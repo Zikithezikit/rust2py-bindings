@@ -23,8 +23,10 @@ include = ["/src", "/tests", "/README.md", "/LICENSE-*"]
 dev = ["mypy", "pytest", "ruff"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "D", "C90", "BLE", "PLW", "RET", "SIM"]
+select = ["E", "F", "I", "UP", "B", "D", "S", "C90", "BLE", "PLW", "RET", "SIM"]
 ignore = [
+    "S101", # Assertions state what must hold. User input is checked in other ways.
+    "S603", # Running cargo is the job. Nothing goes through a shell.
     "SIM905", # Long word lists are easier to read and check as plain words.
     "PLW1510", # Every return code is looked at, to explain the failure.
 ]
@@ -33,7 +35,7 @@ ignore = [
 max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["D"]
+"tests/*" = ["D", "S"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
