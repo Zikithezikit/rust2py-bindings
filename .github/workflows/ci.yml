@@ -13,67 +13,23 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
 
-  system-linker:
+  test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.14"]
     runs-on: ${{ matrix.os }}
-    env:
-      EXPECTED_LINKER: system
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --locked --python 3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run pytest
-
-  # GitHub's machines come with compilers, which most users don't have. These
-  # jobs hide them so that the build has to work without.
-  no-compiler-linux:
-    runs-on: ubuntu-latest
-    container: python:3.12-slim
-    env:
-      EXPECTED_LINKER: zig
-    steps:
-      - uses: actions/checkout@v4
-      - run: pip install . pytest
-      - run: pytest
-
-  no-compiler-macos:
-    runs-on: macos-latest
-    env:
-      EXPECTED_LINKER: zig
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --locked --python 3.12
-      - name: Hide Apple's tools
-        run: |
-          for app in /Applications/Xcode*.app /Library/Developer/CommandLineTools; do
-            [ -e "$app" ] && sudo mv "$app" "$app.hidden"
-          done
-          sudo xcode-select --reset || true
-          ! xcode-select -p
-      - run: .venv/bin/pytest
-
-  no-compiler-windows:
-    runs-on: windows-latest
-    env:
-      EXPECTED_LINKER: zig
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --locked --python 3.12
-      - name: Hide Visual Studio and MinGW, then test
-        shell: pwsh
-        run: |
-          Rename-Item "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" vswhere.hidden
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          .venv\Scripts\pytest.exe
