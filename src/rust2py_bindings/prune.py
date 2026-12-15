@@ -153,7 +153,7 @@ def _obtainable(bindings: list[Binding]) -> tuple[set[int], set[int]]:
         static = {
             item.owner for item in usable if item.static and item.owner is not None
         }
-        found = obtainable.union(*(item.gives for item in usable))
+        found = obtainable.union(*(item.gives | item.raises for item in usable))
         if found == obtainable:
             break
         obtainable = found

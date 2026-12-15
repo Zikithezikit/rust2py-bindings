@@ -123,6 +123,19 @@ except semver_rs.RustError as error:
     print(f"Not a version: {error}")
 ```
 
+A `RustError` also says which error it is, so you don't have to search its text:
+
+- `error.kind` is the name of the variant if the crate's error is an enum, and for I/O errors a name such as `"NotFound"`. Otherwise it's `None`.
+- `error.error` is the crate's own error object, with its fields and methods. It's `None` if Python can't hold it.
+
+```python
+except mycrate.RustError as error:
+    if error.kind == "NotFound":
+        ...
+    elif isinstance(error.error, mycrate.LimitError):
+        print("At most", error.error.limit)
+```
+
 A few crashes can't become an exception, because Rust ends the whole process: running out of memory, endless recursion, and crates that abort on purpose.
 
 ## What it leaves out

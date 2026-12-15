@@ -9,6 +9,7 @@ import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -107,6 +108,29 @@ def test_errors(m: ModuleType, tmp_path: Path) -> None:
         m.Level.from_str("?")
     with pytest.raises(m.RustError):
         m.read_text(tmp_path / "missing")
+
+
+def test_telling_errors_apart(m: ModuleType, tmp_path: Path) -> None:
+    def caught(call: Callable[..., object], *arguments: object) -> Any:
+        with pytest.raises(m.RustError) as error:
+            call(*arguments)
+        return error.value
+
+    error = caught(m.circle, -1.0)
+    assert (error.kind, str(error)) == ("Negative", "size -1 is negative")
+    assert isinstance(error.error, m.ShapeError) and str(error.error) == str(error)
+
+    error = caught(m.limited, 10)
+    assert error.kind is None and error.error.limit == 9
+    # Its type can't come along, but the function and the kind do.
+    error = caught(m.untie, 1)
+    assert (error.kind, error.error, str(error)) == ("Knot", None, "Knot(1)")
+    error = caught(m.read_text, tmp_path / "missing")
+    assert (error.kind, error.error) == ("NotFound", None)
+    error = caught(m.Level.from_str, "?")
+    assert (error.kind, error.error) == (None, None)
+    error = caught(m.divide, 1, 0)
+    assert (error.kind, error.error) == (None, None)
 
 
 def message(error: type[Exception], call: Callable[[], object]) -> str:
@@ -278,7 +302,7 @@ def test_everything_left_out_is_explained(built: Path) -> None:
             "view",
         },
         "Uses a type that has no Python counterpart yet:": {"groups", "pairs"},
-        "Can't be moved between threads, which Python needs:": {"Shared"},
+        "Can't be moved between threads, which Python needs:": {"Shared", "Tangled"},
         "Needs a type that was left out:": {"unwrap_shared"},
         "Can crash Python if used wrongly:": {"peek"},
         "Runs asynchronously, which isn't supported yet:": {"later"},

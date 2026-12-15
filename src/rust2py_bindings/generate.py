@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
-from rust2py_bindings.bindings import RESERVED, Binding
+from rust2py_bindings.bindings import ERROR_OBJECT, RESERVED, Binding
 from rust2py_bindings.mapping import wrapper_name
 from rust2py_bindings.text import clean_docs, docstring, indent, python_name
 
@@ -40,6 +40,27 @@ pyo3::create_exception!(
 
 fn r2p_error(text: &str) -> PyErr {
     RustError::new_err(text.to_string())
+}
+
+/// Reports an error of the crate, with what is known besides its message.
+fn r2p_failure(
+    py: Python<'_>,
+    text: &str,
+    kind: Option<&str>,
+    object: Option<Py<PyAny>>,
+) -> PyErr {
+    let error = r2p_error(text);
+    // If these fail, the message still gets through.
+    let _ = error.value(py).setattr("kind", kind);
+    let _ = error.value(py).setattr("error", object);
+    error
+}
+
+fn r2p_object<T>(py: Python<'_>, value: T) -> Option<Py<PyAny>>
+where
+    T: for<'py> IntoPyObject<'py>,
+{
+    value.into_py_any(py).ok()
 }
 
 /// Runs a call and returns the message of a panic as the error.
@@ -188,7 +209,15 @@ import pathlib as _pathlib
 import typing as _typing
 
 class RustError(Exception):
-    \"\"\"The Rust code reported an error, or returned what Python can't hold.\"\"\"
+    \"\"\"The Rust code reported an error, or returned what Python can't hold.
+
+    Attributes:
+        kind: Which of the crate's errors it is, if it has several.
+        error: The crate's own error object, if Python can hold it.
+    \"\"\"
+
+    kind: _builtins.str | None
+    error: _builtins.object
 
 class RustPanic(RustError):
     \"\"\"The Rust code hit a bug and stopped.\"\"\"
@@ -226,12 +255,17 @@ def rust_source(
         lines.append(rng)
     owners: dict[int, str] = {}
 
+    classes, members, rest = _grouped(bindings)
+    present = {item.owner for item in classes}
+
     def emit(line: str, key: str) -> None:
         assert "\n" not in line, key
-        lines.append(line)
+        # Errors whose class was left out still have their message.
+        lines.append(
+            ERROR_OBJECT.sub(lambda m: m[0] if int(m[1]) in present else "None", line)
+        )
         owners[len(lines)] = key
 
-    classes, members, rest = _grouped(bindings)
     for item in classes:
         assert item.owner is not None
         emit(item.rust, item.key)
@@ -247,7 +281,10 @@ def rust_source(
         "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {",
         "    // Panics become exceptions, so don't print them as well.",
         "    std::panic::set_hook(Box::new(|_| {}));",
-        '    m.add("RustError", m.py().get_type::<RustError>())?;',
+        "    let error = m.py().get_type::<RustError>();",
+        '    error.setattr("kind", m.py().None())?;',
+        '    error.setattr("error", m.py().None())?;',
+        '    m.add("RustError", error)?;',
         '    m.add("RustPanic", m.py().get_type::<RustPanic>())?;',
     ]
     for item in classes:

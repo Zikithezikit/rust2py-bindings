@@ -184,6 +184,26 @@ pub fn circle(radius: f64) -> Result<Shape, ShapeError> {
     Ok(Shape::Circle(radius))
 }
 
+/// Says more than its message.
+#[derive(Debug)]
+pub struct LimitError {
+    pub limit: u32,
+}
+
+pub fn limited(size: u32) -> Result<u32, LimitError> {
+    if size > 9 { Err(LimitError { limit: 9 }) } else { Ok(size) }
+}
+
+/// Can't move between threads, so it can't become a class.
+#[derive(Debug)]
+pub enum Tangled {
+    Knot(Rc<u8>),
+}
+
+pub fn untie(strings: u8) -> Result<u8, Tangled> {
+    Err(Tangled::Knot(Rc::new(strings)))
+}
+
 pub fn total_area(shapes: &[Shape]) -> f64 {
     shapes.iter().map(Shape::area).sum()
 }
