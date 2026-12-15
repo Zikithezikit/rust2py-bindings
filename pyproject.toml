@@ -15,11 +15,22 @@ dependencies = ["maturin==1.16.0"]
 [project.urls]
 Source = "https://github.com/Zikithezikit/rust2py-bindings"
 
+# A list, so that stray local files never end up in a release.
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/README.md", "/LICENSE-*"]
+
 [dependency-groups]
 dev = ["mypy", "pytest", "ruff"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "D"]
+select = ["E", "F", "I", "UP", "B", "D", "C90", "BLE", "PLW", "RET", "SIM"]
+ignore = [
+    "SIM905", # Long word lists are easier to read and check as plain words.
+    "PLW1510", # Every return code is looked at, to explain the failure.
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["D"]
