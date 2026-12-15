@@ -1,0 +1,233 @@
+"""Wraps a crate that has one of everything, and uses the result."""
+
+import datetime
+import importlib
+import subprocess
+import sys
+import threading
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from rust2py_bindings import package as packaging
+from rust2py_bindings.cli import main
+
+SHAPES = Path(__file__).parent / "fixtures" / "shapes"
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    folder = tmp_path_factory.mktemp("shapes")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(folder)
+        patch.setattr(packaging, "can_install", lambda: False)
+        with (folder / "out.txt").open("w", encoding="utf-8") as out:
+            patch.setattr(sys, "stdout", out)
+            assert main([str(SHAPES), "--why", "--features", "extra"]) == 0
+    (wheel,) = folder.glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(folder / "site")
+    return folder
+
+
+@pytest.fixture(scope="module")
+def m(built: Path) -> Iterator[ModuleType]:
+    sys.path.insert(0, str(built / "site"))
+    yield importlib.import_module("shapes_rs")
+    sys.path.remove(str(built / "site"))
+
+
+def test_fields_and_constructor(m: ModuleType) -> None:
+    point = m.Point(1.5, 2.0, None, "a")
+    assert (point.x, point.y, point.lambda_, point.type) == (1.5, 2.0, None, "a")
+    point.x, point.lambda_ = 3.0, 4
+    assert (point.x, point.lambda_) == (3.0, 4)
+    with pytest.raises(TypeError):
+        point.x = "wide"
+
+
+def test_methods(m: ModuleType) -> None:
+    point = m.Point(1.0, 2.0, None, "a")
+    assert point.shift(1.0, 1.0).shift(1.0, 1.0) is point
+    assert point.into_pair() == (3.0, 4.0) == (point.x, point.y)
+    assert point.str() == "a"
+    assert point.label("<") == "<a" and point.label("<", suffix=">") == "<a>"
+    other = m.Point(0.0, 0.0, None, "")
+    point.drain_into(other)
+    assert (point.x, other.x) == (0.0, 3.0)
+    with pytest.raises(RuntimeError):
+        point.drain_into(point)
+    assert m.Point(0.0, 0.0, None, "") == m.Point.ORIGIN
+
+
+def test_returning_itself_or_another(m: ModuleType) -> None:
+    node = m.Node()
+    assert node.last() is node.add("child") is node.last.__self__
+    with pytest.raises(m.RustError, match="inside of another object"):
+        node.last()
+
+
+def test_comparing_printing_hashing(m: ModuleType) -> None:
+    a, b = m.Point(1.0, 0.0, None, ""), m.Point(2.0, 0.0, None, "")
+    assert a < b and a != b and a != 1 and (a == "a") is False
+    nan = m.Point(float("nan"), 0.0, None, "")
+    assert nan != nan and not nan < a
+    assert repr(a).startswith("Point { x: 1.0")
+    with pytest.raises(TypeError):
+        hash(a)
+    with pytest.raises(TypeError):
+        assert a < 1
+    assert {m.Level.Low: 1}[m.Level.Low] == 1
+    assert m.Level.Low < m.Level.High
+
+
+def test_enums(m: ModuleType) -> None:
+    assert repr(m.Level.None_) == "None"
+    assert m.Shape.Empty.area() == 0.0
+    assert m.Shape.Circle(2.0).area() == 12.0
+    assert m.Shape.Box(width=2.0, height=3.0).area() == 6.0
+    assert m.Level.from_str("low") == m.Level.Low
+
+
+def test_lists_of_own_types(m: ModuleType) -> None:
+    shapes = [m.Shape.Circle(1.0), m.Shape.Box(1.0, 2.0)]
+    assert m.total_area(shapes) == 5.0
+    everything, last = m.split(shapes)
+    assert everything == shapes and last == shapes[-1]
+    assert m.split([]) == ([], None)
+
+
+def test_errors(m: ModuleType, tmp_path: Path) -> None:
+    with pytest.raises(m.RustError, match="size -1 is negative"):
+        m.circle(-1.0)
+    with pytest.raises(m.RustError, match="reported an error"):
+        m.Level.from_str("?")
+    with pytest.raises(m.RustError):
+        m.read_text(tmp_path / "missing")
+    with pytest.raises(OverflowError):
+        m.divide(2**40, 1)
+
+
+def test_panic_is_an_ordinary_exception(
+    m: ModuleType, capfd: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(Exception, match="divide by zero") as error:
+        m.divide(1, 0)
+    assert isinstance(error.value, m.RustPanic | m.RustError)
+    assert m.divide(6, 3) == 2
+    assert capfd.readouterr().err == ""
+
+
+def test_containers_and_std_types(m: ModuleType, tmp_path: Path) -> None:
+    assert m.containers(["a"], {"b": 2}, {1, 2}) == {"a": [4]}
+    assert m.joined(["a", "b"], "-") == "a-b"
+    assert m.shout("a") == "A"
+    second = datetime.timedelta(seconds=1)
+    assert m.twice(second) == 2 * second
+    assert m.parent(tmp_path) == tmp_path.parent
+    assert m.compare(1, 2) == -1
+    assert m.list(2) == b"\x01\x01"
+    (tmp_path / "f").write_text("hi")
+    assert m.read_text(tmp_path / "f") == "hi"
+
+
+def test_fixed_lengths(m: ModuleType) -> None:
+    assert m.sum_key(b"\x01\x01\x01\x01", [2, 3]) == 11
+    with pytest.raises(ValueError, match="expected 4 bytes, got 1"):
+        m.sum_key(b"\x01", [2, 3])
+    with pytest.raises(ValueError, match="expected 2 items, got 3"):
+        m.sum_key(b"\x01\x01\x01\x01", [1, 2, 3])
+
+
+def test_iterator(m: ModuleType) -> None:
+    assert list(m.Counter(3)) == [2, 1, 0]
+    assert m.Counter(3).peek() == 3
+
+
+def test_traits(m: ModuleType) -> None:
+    assert m.louder("hey") == "hey!"
+    assert m.Level.Low.louder() == "Low!"
+
+
+def test_aliases_of_generic_types(m: ModuleType) -> None:
+    numbers, words = m.NumberStack(), m.WordStack()
+    numbers.push(2)
+    numbers.push(3)
+    words.push("a")
+    assert numbers.sum() == 5 and numbers.pop() == 3 and words.pop() == "a"
+    assert not hasattr(words, "sum")
+    with pytest.raises(TypeError):
+        words.push(1)
+
+
+def test_modules(m: ModuleType) -> None:
+    assert m.RustError_(3).code == 3 and issubclass(m.RustPanic, m.RustError)
+    assert m.deep.make().__class__ is m.deep.Point is not m.Point
+    assert m.deep.deeper.depth() == 2
+    assert m.deep.Point.__module__ == "shapes_rs.deep"
+    assert (m.CORNERS, m.GREETING, m.extra()) == (4, "hello", 42)
+
+
+def test_docs(m: ModuleType) -> None:
+    assert m.Point.__doc__.startswith('A point. Tricky docs: """ \\ \\" {braces}')
+    assert "Rust" not in m.Point.__doc__
+    assert m.Point.x.__doc__ == "Distance to the right."
+    assert m.__doc__.startswith("Every kind of item")
+
+
+def test_threads(m: ModuleType) -> None:
+    results: list[int] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(m.divide(8, 2)))
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert results == [4] * 8
+
+
+def test_stub_passes_a_type_checker(built: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "mypy", "--strict", str(built / "site" / "shapes_rs")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout
+
+
+def test_everything_left_out_is_explained(built: Path) -> None:
+    reasons: dict[str, set[str]] = {}
+    reason = ""
+    for line in (built / "out.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("    "):
+            reasons.setdefault(reason, set()).add(line.strip())
+        elif line.startswith("  "):
+            reason = line.strip()
+    assert reasons == {
+        "Holds or returns a view into other data, which Python can't keep safely:": {
+            "View",
+            "view",
+        },
+        "Can't be moved between threads, which Python needs:": {"Shared"},
+        "Needs a type that was left out:": {"unwrap_shared"},
+        "Can crash Python if used wrongly:": {"peek"},
+        "Runs asynchronously, which isn't supported yet:": {"later"},
+        "Needs a function to call back, which isn't supported yet:": {"apply"},
+        "Accepts many possible types, and none could be chosen safely:": {"largest"},
+        "Changes a value you pass in, and Python wouldn't see the change:": {"fill"},
+        "Gives direct access to the inside of another object:": {
+            "Point.x_mut",
+            "Node.leaked",
+        },
+        "Needs a copy of a value that can't be copied:": {"Counter.consume"},
+    }
+
+
+def test_wheel_version(built: Path) -> None:
+    (wheel,) = built.glob("*.whl")
+    assert wheel.name.startswith("rust2py_bindings_shapes-0.1.0b2-")

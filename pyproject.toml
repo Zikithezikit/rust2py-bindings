@@ -12,6 +12,9 @@ license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 dependencies = ["maturin==1.16.0"]
 
+[project.scripts]
+rust2py-bindings = "rust2py_bindings.cli:main"
+
 [project.urls]
 Source = "https://github.com/Zikithezikit/rust2py-bindings"
 

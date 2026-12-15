@@ -1,0 +1,9 @@
+[package]
+name = "shapes"
+version = "0.1.0-beta.2"
+edition = "2021"
+
+[features]
+extra = []
+
+[workspace]
