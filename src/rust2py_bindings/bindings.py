@@ -670,15 +670,17 @@ class _Planner:
             self._skip(label, error.reason)
             return
         name = self._native_name(item)
+        # Not just `f16` or `f32`, which are types in Rust.
+        function = f"fn_{suffix}"
         self._add(
             Binding(
                 key=label,
                 kind="function",
                 rust=f"{rust_docs(item.docs)}#[pyfunction] "
                 f"#[pyo3(name = {rust_string(name)})] {call.signature()} "
-                f"{call.function(f'f{suffix}')} "
-                f"fn add_f{suffix}(m: &Bound<'_, PyModule>) -> PyResult<()> "
-                f"{{ m.add_function(wrap_pyfunction!(f{suffix}, m)?) }}",
+                f"{call.function(function)} "
+                f"fn add_{function}(m: &Bound<'_, PyModule>) -> PyResult<()> "
+                f"{{ m.add_function(wrap_pyfunction!({function}, m)?) }}",
                 stub=call.stub(name, item.docs),
                 name=name,
                 module=item.module,
