@@ -1,6 +1,7 @@
 """Wraps a crate that has one of everything, and uses the result."""
 
 import datetime
+import functools
 import importlib
 import subprocess
 import sys
@@ -188,6 +189,15 @@ def test_small_floats_do_not_turn_into_infinity(m: ModuleType) -> None:
         lambda: m.half(0.0, [1e300], [0.0, 0.0]),
         lambda: m.half(0.0, [], [0.0, 1e300]),
     )
+    nothing: tuple[Any, ...] = ((0.0, 1), {}, None, [])
+    assert m.hidden((1.0, 1), {"a": 2.0}, (3.0, 4.0), [[5.0], [6.0]]) == 21.0
+    assert m.hidden(*nothing) == 0.0
+    for position, value in enumerate(
+        ((1e300, 1), {"a": 1e300}, (0.0, 1e300), [[], [1e300]])
+    ):
+        given = (*nothing[:position], value, *nothing[position + 1 :])
+        assert "32 bits" in message(OverflowError, functools.partial(m.hidden, *given))
+    assert (m.optional(), m.optional(1.0, [2.0, 3.0], "here")) == (0, 4)
     for call in calls:
         assert "32 bits" in message(OverflowError, call)
 

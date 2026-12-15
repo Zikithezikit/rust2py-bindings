@@ -266,6 +266,22 @@ pub fn half(size: f32, more: &[f32], pair: [f32; 2]) -> f32 {
     (size + more.iter().sum::<f32>() + pair[0] + pair[1]) / 2.0
 }
 
+/// Small floats wherever they can hide.
+pub fn hidden(
+    pair: (f32, u8),
+    by_name: HashMap<String, f32>,
+    maybe: Option<(f32, f32)>,
+    rows: Vec<Vec<f32>>,
+) -> f32 {
+    let rest = maybe.map_or(0.0, |(a, b)| a + b);
+    pair.0 + by_name.values().sum::<f32>() + rest + rows.concat().iter().sum::<f32>()
+}
+
+/// References that can be left out.
+pub fn optional(one: Option<&f32>, many: Option<&[f32]>, at: Option<&Path>) -> usize {
+    one.iter().count() + many.map_or(0, <[f32]>::len) + at.iter().count()
+}
+
 pub fn parent(path: PathBuf) -> Option<PathBuf> {
     path.parent().map(Path::to_path_buf)
 }

@@ -75,7 +75,6 @@ _ANNOTATIONS = {
     "std::path::PathBuf": PATH_ANNOTATION,
     "f64": "float",
 }
-_F32_LIST = "{}.into_iter().map(|v| v.0).collect::<Vec<f32>>()"
 # Python refuses these as keys, also inside a tuple.
 _UNHASHABLE = re.compile(r"\b(?:list|dict|set)\[")
 _RNG_TRAITS = {"CryptoRng", "CryptoRngCore", "RngCore", "Rng", "RngExt"} | {
@@ -273,8 +272,6 @@ class Mapper:
                 return self._instance(data["id"], "{}.inner.clone()")
             if (value := self._std_argument(data, scope)) is not None:
                 return value
-        if rust_type == {"primitive": "f32"}:
-            return Value("R2pF32", "{}.0", "float")
         return self.owned(rust_type, scope, argument=True)
 
     def _std_argument(self, data: Json, scope: Scope) -> Value | None:
@@ -340,10 +337,9 @@ class Mapper:
         if path is not None and path["id"] in self.classes:
             inner = self._instance(path["id"], "{}.inner.clone()")
             expr = f"{{}}.iter().map(|v| {inner.apply('v')}).collect::<Vec<_>>()"
-        elif element == {"primitive": "f32"}:
-            inner, expr = self.argument(element, scope), _F32_LIST
         else:
-            inner, expr = self.owned(element, scope, argument=True), "{}"
+            inner = self.owned(element, scope, argument=True)
+            expr = _each(inner)
         return Value(
             f"Vec<{inner.rust}>", expr, f"_abc.Sequence[{inner.python}]", inner.uses
         )
@@ -353,11 +349,8 @@ class Mapper:
         if data["type"] == {"primitive": "u8"}:
             made = "r2p_bytes({}, stringify!({}))?"
             return Value("&[u8]", expr.replace("{}", made), "bytes")
-        if self.resolve(data["type"], scope) == {"primitive": "f32"}:
-            inner, items = self.argument(data["type"], scope), _F32_LIST
-        else:
-            inner, items = self.owned(data["type"], scope, argument=True), "{}"
-        made = f"r2p_array({items}, stringify!({{}}))?"
+        inner = self.owned(data["type"], scope, argument=True)
+        made = f"r2p_array({_each(inner)}, stringify!({{}}))?"
         return Value(
             f"Vec<{inner.rust}>",
             expr.replace("{}", made),
@@ -373,12 +366,23 @@ class Mapper:
             if "&mut" in inner.expr:
                 raise Unsupported(Reason.CHANGES_ARGUMENT)
             expr = f"{{}}.as_ref().map(|v| {inner.apply('v')})"
-        elif inner.expr == "&{}":
-            expr = "{}.as_ref()"
+        elif inner.expr.startswith("&{}"):
+            # Convert first: a reference can't outlive the closure that makes it.
+            expr = _inside_option(replace(inner, expr=inner.expr[1:]))
+            expr += ".as_deref()" if self._is_view(inner_type, scope) else ".as_ref()"
         elif inner.expr != "{}":
             expr = f"{{}}.map(|v| {inner.apply('v')})"
         return Value(
             f"Option<{inner.rust}>", expr, f"{inner.python} | None", inner.uses
+        )
+
+    def _is_view(self, rust_type: Json, scope: Scope) -> bool:
+        """Return whether a type is ``&[T]`` or ``&Path``, and not ``&Vec<T>``."""
+        reference = self.resolve(rust_type, scope).get("borrowed_ref")
+        target = self.resolve(reference["type"], scope) if reference else {}
+        path = target.get("resolved_path")
+        return "slice" in target or (
+            path is not None and self._std_path(path)[-1] == "Path"
         )
 
     def instance(self, type_id: int) -> Value:
@@ -412,6 +416,8 @@ class Mapper:
             raise Unsupported(Reason.TYPE)
         rust_type = self.resolve(rust_type, scope)
         kind, data = next(iter(rust_type.items()))
+        if arg and data == "f32":
+            return Value("R2pF32", "{}.0", "float")
         if kind == "primitive" and data in PRIMITIVES:
             return Value(data, "{}", PRIMITIVES[data])
         if kind == "generic" and data in scope.generics:
@@ -422,12 +428,7 @@ class Mapper:
             return Value(rust, "{}", _ANNOTATIONS[rust])
         if kind == "tuple":
             parts = [self._owned(part, scope, arg, depth + 1) for part in data]
-            if not parts:
-                return Value("()", "{}", "None")
-            rust = "(" + "".join(f"{part.rust}, " for part in parts) + ")"
-            return Value(
-                rust, "{}", f"tuple[{', '.join(part.python for part in parts)}]"
-            )
+            return _tuple(parts) if parts else Value("()", "{}", "None")
         if kind == "resolved_path":
             return self._owned_path(data, scope, arg, depth)
         raise Unsupported(_reason(kind, data))
@@ -451,16 +452,21 @@ class Mapper:
         if not arg and std[-1] in _MAPS | _SETS and _UNHASHABLE.search(names[0]):
             raise Unsupported(Reason.TYPE)
         if std[-1] == "Option":
-            return Value(f"Option<{inner}>", "{}", f"{names[0]} | None")
+            expr = _inside_option(parts[0])
+            return Value(f"Option<{inner}>", expr, f"{names[0]} | None")
         if std[-1] == "Vec":
             if inner == "u8":
                 return Value("Vec<u8>", "{}", "bytes")
             container = "_abc.Sequence" if arg else "list"
-            return Value(f"Vec<{inner}>", "{}", f"{container}[{names[0]}]")
+            return Value(f"Vec<{inner}>", _each(parts[0]), f"{container}[{names[0]}]")
         rust = f"std::collections::{std[-1]}<{inner}>"
         if std[-1] in _SETS:
             return Value(rust, "{}", f"set[{names[0]}]")
-        return Value(rust, "{}", f"dict[{names[0]}, {names[1]}]")
+        expr = "{}"
+        if parts[1].expr != "{}":
+            expr = f"{{}}.into_iter().map(|(k, v)| (k, {parts[1].apply('v')}))"
+            expr += f".collect::<std::collections::{std[-1]}<_, _>>()"
+        return Value(rust, expr, f"dict[{names[0]}, {names[1]}]")
 
     def result(self, rust_type: Json, scope: Scope) -> Value:
         """Map a returned value. ``Result`` is the caller's business.
@@ -484,7 +490,7 @@ class Mapper:
                 return Value("Vec<u8>", "{}.to_vec()", "bytes")
             return self._list(data["type"], scope, depth)
         if kind == "tuple" and data:
-            return self._tuple(data, scope, depth)
+            return _tuple([self._result(part, scope, depth + 1) for part in data])
         if kind == "resolved_path":
             if data["id"] in self.classes:
                 return self.instance(data["id"])
@@ -536,17 +542,6 @@ class Mapper:
             f"{{}}.into_iter().map(|v| {inner.apply('v')}).collect::<Vec<_>>()",
             f"list[{inner.python}]",
             inner.uses,
-        )
-
-    def _tuple(self, parts: list[Json], scope: Scope, depth: int) -> Value:
-        values = [self._result(part, scope, depth + 1) for part in parts]
-        made = "".join(f"{value.apply(f't.{i}')}, " for i, value in enumerate(values))
-        uses: frozenset[int] = frozenset().union(*(value.uses for value in values))
-        return Value(
-            "(" + "".join(f"{value.rust}, " for value in values) + ")",
-            f"{{ let t = {{}}; ({made}) }}",
-            f"tuple[{', '.join(value.python for value in values)}]",
-            uses,
         )
 
     def generics(self, declared: Json, scope: Scope) -> dict[str, Value]:
@@ -629,7 +624,7 @@ class Mapper:
                 expr = "{}.iter().map(String::as_str)"
                 return Value("Vec<String>", expr, "_abc.Iterable[str]")
             inner = self.owned(item, scope, argument=True)
-            expr = "{}.into_iter()" if name == "Iterator" else "{}"
+            expr = _each(inner) + (".into_iter()" if name == "Iterator" else "")
             return Value(f"Vec<{inner.rust}>", expr, f"_abc.Sequence[{inner.python}]")
         raise Unsupported(Reason.GENERIC)
 
@@ -650,6 +645,30 @@ class Mapper:
             return Reason.TYPE
         borrowed = any("lifetime" in param["kind"] for param in params)
         return Reason.BORROWED if borrowed else Reason.GENERIC
+
+
+def _each(item: Value) -> str:
+    """Return the conversion of a list of such items."""
+    if item.expr == "{}":
+        return "{}"
+    return f"{{}}.into_iter().map(|v| {item.apply('v')}).collect::<Vec<_>>()"
+
+
+def _inside_option(value: Value) -> str:
+    return "{}" if value.expr == "{}" else f"{{}}.map(|v| {value.apply('v')})"
+
+
+def _tuple(values: list[Value]) -> Value:
+    expr = "{}"
+    if any(value.expr != "{}" for value in values):
+        made = "".join(f"{value.apply(f't.{i}')}, " for i, value in enumerate(values))
+        expr = f"{{ let t = {{}}; ({made}) }}"
+    return Value(
+        "(" + "".join(f"{value.rust}, " for value in values) + ")",
+        expr,
+        f"tuple[{', '.join(value.python for value in values)}]",
+        frozenset().union(*(value.uses for value in values)),
+    )
 
 
 def _wrap(value: Value, outer: str) -> Value:
