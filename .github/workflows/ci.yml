@@ -2,18 +2,24 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked
       - run: uv run ruff check .
@@ -21,15 +27,54 @@ jobs:
       - run: uv run mypy
 
   test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }}, rust ${{ matrix.rust }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.14"]
+        rust: ["1.100.1"]
+        include:
+          # Can't load the packages that other versions share.
+          - os: ubuntu-latest
+            python: "3.14t"
+            rust: "1.100.1"
+          # The oldest Rust that works.
+          - os: ubuntu-latest
+            python: "3.12"
+            rust: "1.99.1"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update && rustup default ${{ matrix.rust }}
+        shell: bash
       - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run pytest
+      - name: Install a package the way a user does
+        shell: bash
+        run: |
+          uv run rust2py-bindings ./tests/fixtures/shapes
+          uv run python -c "import shapes_rs; assert shapes_rs.divide(6, 3) == 2"
+
+  # Real crates from crates.io. The run's summary shows how much of each works.
+  crates:
+    name: crates (${{ matrix.os }})
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
+        shell: bash
+      - run: uv sync --locked --python 3.12
+      - run: uv run pytest -m crates

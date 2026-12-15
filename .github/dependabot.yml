@@ -1,0 +1,32 @@
+# Weekly updates, opened against `dev` like every other pull request.
+version: 2
+updates:
+  # A new maturin also changes what we write into generated projects.
+  - package-ecosystem: uv
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    open-pull-requests-limit: 5
+
+  # PyO3. A test keeps this in step with the version we generate code for.
+  - package-ecosystem: cargo
+    directory: /tests/hello
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
