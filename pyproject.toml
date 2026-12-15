@@ -8,6 +8,8 @@ version = "0.0.1"
 description = "Turn a Rust crate into a Python package, no Rust knowledge needed"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 dependencies = [
     "maturin==1.16.0",
     "truststore>=0.10",

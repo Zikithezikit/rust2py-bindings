@@ -16,3 +16,7 @@ $ uv run pytest
 
 The first test run downloads Rust (about 125 MB) into your user cache folder.
 Your own Rust setup, if you have one, is left alone.
+
+## License
+
+MIT or Apache-2.0, at your option.
