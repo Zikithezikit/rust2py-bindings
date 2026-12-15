@@ -11,6 +11,7 @@ import pytest
 
 from rust2py_bindings import toolchain
 from rust2py_bindings.errors import UserError
+from rust2py_bindings.project import PYO3_VERSION
 from rust2py_bindings.toolchain import FALLBACK_RUST, find_rust
 
 HELLO = Path(__file__).parent / "hello"
@@ -116,3 +117,8 @@ def test_functions_are_short() -> None:
             if isinstance(node, ast.FunctionDef) and node.end_lineno:
                 length = node.end_lineno - node.lineno + 1
                 assert length <= 60, f"{file.name}: {node.name} has {length} lines"
+
+
+def test_hello_uses_the_pyo3_we_generate_for() -> None:
+    manifest = (HELLO / "Cargo.toml").read_text(encoding="utf-8")
+    assert f'pyo3 = "={PYO3_VERSION}"' in manifest
