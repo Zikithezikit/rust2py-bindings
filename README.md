@@ -1,11 +1,18 @@
 # rust2py-bindings
 
 Turn a Rust crate into a Python package with one command. You don't need to
-know Rust or have it installed.
+know Rust.
 
-This is early work and there is no command to run yet. What exists so far is
-the part that sets up a private copy of Rust, and a linker if your computer
-doesn't have one.
+This is early work and there is no command to run yet.
+
+## Requirements
+
+- Python 3.10 or newer
+- Rust 1.99 or 1.100, from [rustup.rs](https://rustup.rs)
+- A linker, which Rust needs to build anything:
+  - Windows: Build Tools for Visual Studio, with "Desktop development with C++"
+  - macOS: `xcode-select --install`
+  - Linux: a C compiler, for example `sudo apt install build-essential`
 
 ## Development
 
@@ -13,9 +20,6 @@ doesn't have one.
 $ uv sync
 $ uv run pytest
 ```
-
-The first test run downloads Rust (about 125 MB) into your user cache folder.
-Your own Rust setup, if you have one, is left alone.
 
 ## License
 
