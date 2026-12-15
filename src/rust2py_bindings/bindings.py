@@ -97,16 +97,41 @@ class Plan:
     errors: set[int] = field(default_factory=set)
 
 
+# The name of the argument that gives a wrapper access to Python.
+_PY = "r2p_py: Python<'_>"
+
+
+def _give(value: Value, made: str, py: str = "r2p_py") -> str:
+    """Return the code that hands a value to Python, as a ``PyResult``."""
+    return f"r2p_out::<{value.rust}>({py}, {value.apply(made)})"
+
+
+def _take(name: str, value: Value, python: str) -> tuple[str, str]:
+    """Return an argument's declaration, and the code that reads it."""
+    optional = value.rust.startswith("Option<")
+    read, given = "r2p_in", "&Bound<'_, PyAny>"
+    if optional:
+        read, given = "r2p_maybe_in", f"Option<{given}>"
+    mutable = "mut " if value.rust.startswith("PyRefMut") else ""
+    return (
+        f"{name}: {given}",
+        f"let {mutable}{name}: {value.rust} = "
+        f"{read}({name}, {rust_string(python)}, {rust_string(value.expected)})?; ",
+    )
+
+
 @dataclass(frozen=True)
 class _Call:
     """A signature, mapped.
 
     The receiver is ``slf`` when the method returns the object it was called on.
+    The body is complete statements, and ``made`` the Rust value they end with.
     """
 
     arguments: tuple[tuple[str, Value], ...]
     result: Value
     body: str
+    made: str = ""
     receiver: Literal["", "&self", "&mut self", "slf"] = ""
 
     @property
@@ -129,25 +154,37 @@ class _Call:
         ]
         return f"#[pyo3(signature = ({', '.join(names)}))]"
 
-    def function(self, name: str) -> str:
-        """Return the wrapper function itself."""
-        arguments = [
-            f"{'mut ' if value.rust.startswith('PyRefMut') else ''}"
-            f"{rust_name(python_name(argument))}: {value.rust}"
+    def function(self, name: str, *, constructs: bool = False) -> str:
+        """Return the wrapper function itself.
+
+        Args:
+            name: What to call it.
+            constructs: Whether it's a constructor, which returns the bare class.
+        """
+        taken = [
+            _take(rust_name(python_name(argument)), value, python_name(argument))
             for argument, value in self.arguments
         ]
+        arguments = [declared for declared, _ in taken]
+        body = "".join(read for _, read in taken) + self.body
         if self.receiver == "slf":
             arguments.insert(0, "mut slf: PyRefMut<'py, Self>")
             return (
                 f"fn {name}<'py>({', '.join(arguments)}) "
                 f"-> PyResult<{self.result.rust}> "
-                f"{{ r2p_guard(|| {{ {self.body} }})?; Ok(slf) }}"
+                f"{{ r2p_guard(|| {{ {body} }})?; Ok(slf) }}"
             )
+        arguments.insert(0, _PY)
         if self.receiver:
             arguments.insert(0, self.receiver)
+        # PyO3 makes () an empty tuple, unless the function itself returns it.
+        if constructs or self.result.rust == "()":
+            output, body = self.result.rust, f"{body}Ok({self.result.apply(self.made)})"
+        else:
+            output, body = "Py<PyAny>", body + _give(self.result, self.made)
         return (
-            f"fn {name}({', '.join(arguments)}) -> PyResult<{self.result.rust}> "
-            f"{{ r2p_guard(|| {{ {self.body} }}) }}"
+            f"fn {name}({', '.join(arguments)}) -> PyResult<{output}> "
+            f"{{ r2p_guard(|| {{ {body} }}) }}"
         )
 
     def stub(self, name: str, docs: str, first: str = "") -> tuple[str, ...]:
@@ -343,7 +380,7 @@ class _Planner:
                 key=f"{_label(item)}.new",
                 kind="method",
                 rust=f"{rust_docs(docs)}#[new] {call.signature()} "
-                f"{call.function(f'n{item.id}')}",
+                f"{call.function(f'n{item.id}', constructs=True)}",
                 stub=call.stub("__new__", docs, "cls"),
                 owner=item.id,
                 takes=call.takes,
@@ -370,9 +407,7 @@ class _Planner:
                 pass  # Fall back to the default value, if there is one.
         if made is not None:
             result = self.mapper.instance(item.id)
-            self._add_constructor(
-                item, _Call((), result, f"Ok({result.apply(made)})"), ""
-            )
+            self._add_constructor(item, _Call((), result, "", made), "")
 
     def _construct(
         self, item: Item, ids: list[int], made: str, *, named: bool
@@ -391,7 +426,7 @@ class _Planner:
         inner = ", ".join(given)
         made = f"{made} {{ {inner} }}" if named else f"{made}({inner})"
         result = self.mapper.instance(item.id)
-        return _Call(tuple(arguments), result, f"Ok({result.apply(made)})")
+        return _Call(tuple(arguments), result, "", made)
 
     def _variants(self, item: Item) -> None:
         wrapper = self.mapper.instance(item.id)
@@ -453,8 +488,8 @@ class _Planner:
                 key=key,
                 kind="value",
                 rust=f"#[classattr] #[pyo3(name = {rust_string(python)})] "
-                f"fn a{item_id}() -> PyResult<{value.rust}> "
-                f"{{ r2p_guard(|| Ok({value.apply(made)})) }}",
+                f"fn a{item_id}({_PY}) -> PyResult<Py<PyAny>> "
+                f"{{ r2p_guard(|| {_give(value, made)}) }}",
                 stub=(f"{python}: _typing.ClassVar[{value.python}]",),
                 owner=item.id,
                 gives=value.uses,
@@ -490,8 +525,8 @@ class _Planner:
                 key=key,
                 kind="value",
                 rust=f"{rust_docs(docs)}#[getter({rust_name(python)})] "
-                f"fn g{entry['id']}(&self) -> PyResult<{value.rust}> "
-                f"{{ r2p_guard(|| Ok({value.apply(place)})) }}",
+                f"fn g{entry['id']}(&self, {_PY}) -> PyResult<Py<PyAny>> "
+                f"{{ r2p_guard(|| {_give(value, place)}) }}",
                 stub=(
                     "@property",
                     f"def {python}(self) -> {value.python}:",
@@ -508,14 +543,18 @@ class _Planner:
         except Unsupported:
             return  # It can still be read, which is worth keeping.
         python = python_name(entry["name"])
-        place = f"self.inner.{rust_name(entry['name'])}"
+        place, name = f"self.inner.{rust_name(entry['name'])}", rust_name(python)
+        # A setter always gets a value, also when it's None.
+        read = f"let {name}: {value.rust} = r2p_in({name}, "
+        read += f"{rust_string(python)}, {rust_string(value.expected)})?; "
         self._add(
             Binding(
                 key=f"{key} (assignment)",
                 kind="value",
                 rust=f"#[setter({rust_name(python)})] "
-                f"fn s{entry['id']}(&mut self, value: {value.rust}) -> PyResult<()> "
-                f"{{ r2p_guard(|| {{ {place} = {value.apply('value')}; Ok(()) }}) }}",
+                f"fn s{entry['id']}(&mut self, {name}: &Bound<'_, PyAny>) "
+                f"-> PyResult<()> {{ r2p_guard(|| {{ {read}"
+                f"{place} = {value.apply(name)}; Ok(()) }}) }}",
                 stub=(
                     f"@{python}.setter",
                     f"def {python}(self, value: {value.python}) -> None: ...",
@@ -594,8 +633,9 @@ class _Planner:
             "__eq__",
             "fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: CompareOp) "
             "-> PyResult<Py<PyAny>> { let py = other.py(); "
-            f"let Ok(other) = other.extract::<PyRef<'_, {wrapper}>>() "
+            f"let Ok(other) = other.cast::<{wrapper}>() "
             "else { return Ok(py.NotImplemented()) }; "
+            "let other = other.try_borrow()?; "
             f"let same = r2p_guard(|| Ok({compare}(&self.inner, &other.inner, op)))?; "
             "Ok(match same { None => py.NotImplemented(), "
             "Some(same) => PyBool::new(py, same).to_owned().into_any().unbind() }) }",
@@ -623,9 +663,9 @@ class _Planner:
                 key=key,
                 kind="value",
                 rust="fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> { slf } "
-                f"fn __next__(&mut self) -> PyResult<Option<{value.rust}>> "
-                "{ r2p_guard(|| Ok(Iterator::next(&mut self.inner)"
-                f".map(|v| {value.apply('(&v)')}))) }}",
+                f"fn __next__(&mut self, {_PY}) -> PyResult<Option<Py<PyAny>>> "
+                "{ r2p_guard(|| Iterator::next(&mut self.inner)"
+                f".map(|v| {_give(value, '(&v)')}).transpose()) }}",
                 stub=(
                     f"def __iter__(self) -> {self.mapper.names[item.id]}: ...",
                     f"def __next__(self) -> {value.python}: ...",
@@ -642,9 +682,7 @@ class _Planner:
             failure = _VAGUE_ERROR
         result = self.mapper.instance(item.id)
         made = f"<{item.path} as std::str::FromStr>::from_str(text){failure}?"
-        call = _Call(
-            (("text", Value("&str", "{}", "str")),), result, f"Ok({result.apply(made)})"
-        )
+        call = _Call((("text", Value("&str", "{}", "str")),), result, "", made)
         self._add(
             Binding(
                 key=f"{_label(item)}.from_str",
@@ -733,7 +771,7 @@ class _Planner:
                 kind="value",
                 rust=f"fn add_c{item.id}(m: &Bound<'_, PyModule>) -> PyResult<()> "
                 f"{{ m.add({rust_string(name)}, "
-                f"r2p_guard(|| Ok({value.apply(item.path)}))?) }}",
+                f"r2p_guard(|| {_give(value, item.path, 'm.py()')})?) }}",
                 stub=(f"{name}: _typing.Final[{value.python}]",),
                 name=name,
                 module=item.module,
@@ -777,8 +815,8 @@ class _Planner:
         if owner is not None and returns_itself:
             called = called.replace("self.", "slf.", 1)
             return self._chained(called, tuple(arguments), owner)
-        result, body = self._returned(output, called, scope)
-        return _Call(tuple(arguments), result, body, receiver)
+        result, body, made = self._returned(output, called, scope)
+        return _Call(tuple(arguments), result, body, made, receiver)
 
     def _chained(
         self, called: str, arguments: tuple[tuple[str, Value], ...], owner: int
@@ -797,14 +835,14 @@ class _Planner:
             '"This gives direct access to the inside of another object, which '
             "Python can't hold\")) }"
         )
-        return _Call(arguments, same, body, "slf")
+        return _Call(arguments, same, body, receiver="slf")
 
     def _returned(
         self, output: Json | None, called: str, scope: Scope
-    ) -> tuple[Value, str]:
-        """Return the mapped result and the function body that produces it."""
+    ) -> tuple[Value, str, str]:
+        """Return the mapped result, the statements that make it, and its name."""
         if output is None:
-            return Value("()", "{}", "None"), f"{called}; Ok(())"
+            return Value("()", "{}", "None"), f"{called}; ", "()"
         output = self.mapper.resolve(output, scope)
         path = output.get("resolved_path")
         failure = ""
@@ -815,7 +853,7 @@ class _Planner:
             failure = self._failure(args[1], scope) if len(args) > 1 else _ERROR
             failure += "?"
         value = self.mapper.result(output, scope)
-        return value, f"let v = {called}{failure}; Ok({value.apply('v')})"
+        return value, f"let v = {called}{failure}; ", "v"
 
     def _failure(self, error_type: Json, scope: Scope) -> str:
         """Return code that turns a Rust error into an exception."""

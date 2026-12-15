@@ -93,6 +93,38 @@ Two things work differently from most Python code:
 - Reading a property gives you a copy. `shape.center.x = 5` changes the copy and not the shape. Write `center = shape.center`, change it, then `shape.center = center`.
 - A method that would use up its object in Rust works on a copy of it, so the object stays usable.
 
+## When something goes wrong
+
+Everything is an ordinary exception, and `except Exception` catches all of it. Python keeps running.
+
+| What happened | Exception |
+|---|---|
+| an argument has the wrong type | `TypeError` |
+| a number is too large or too small | `OverflowError` |
+| the type is right but the value isn't, such as 3 bytes for a key of 4 | `ValueError` |
+| the same object is used twice in one call, or by two threads at once | `RuntimeError` |
+| the Rust code reports an error | `RustError` |
+| the Rust code returns something that Python can't hold, such as a date before 1970 | `RustError` |
+| the Rust code panics | `RustPanic`, which is also a `RustError` |
+
+The message names the argument and what it should be:
+
+```python
+>>> mycrate.resize(width=70000)
+OverflowError: argument 'width' expects int (0 to 65535): number too large to fit in target type
+```
+
+So a wrong call and a failure in Rust can be told apart:
+
+```python
+try:
+    version = semver_rs.Version.parse(text)
+except semver_rs.RustError as error:
+    print(f"Not a version: {error}")
+```
+
+A few crashes can't become an exception, because Rust ends the whole process: running out of memory, endless recursion, and crates that abort on purpose.
+
 ## What it leaves out
 
 Async functions, callbacks, functions that accept any type, types that borrow from other data (such as `regex::Match`), types from other crates, and `unsafe` functions. Some crates consist of nothing else. `tokio` is one, and the tool says so instead of giving you an empty package.

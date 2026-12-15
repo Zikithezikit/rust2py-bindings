@@ -3,11 +3,11 @@
 //! Every kind of item the tool has to deal with, in one small crate.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Has the name of one of our own classes.
 #[derive(Default)]
@@ -228,6 +228,24 @@ pub fn twice(wait: Duration) -> Duration {
     wait * 2
 }
 
+/// Longer than Python can say.
+pub fn forever() -> Duration {
+    Duration::MAX
+}
+
+/// Python's own conversion of this would panic.
+pub fn moon_landing() -> SystemTime {
+    UNIX_EPOCH - Duration::from_secs(14_182_940)
+}
+
+pub fn next_day(time: SystemTime) -> SystemTime {
+    time + Duration::from_secs(86_400)
+}
+
+pub fn half(size: f32, more: &[f32], pair: [f32; 2]) -> f32 {
+    (size + more.iter().sum::<f32>() + pair[0] + pair[1]) / 2.0
+}
+
 pub fn parent(path: PathBuf) -> Option<PathBuf> {
     path.parent().map(Path::to_path_buf)
 }
@@ -348,6 +366,15 @@ pub fn apply(call: impl Fn(u8) -> u8) -> u8 {
 
 pub fn largest<T: PartialOrd + Copy>(items: &[T]) -> T {
     items[0]
+}
+
+/// Python has no sets of lists.
+pub fn groups() -> BTreeSet<Vec<u16>> {
+    BTreeSet::new()
+}
+
+pub fn pairs() -> BTreeSet<(u8, Vec<u16>)> {
+    BTreeSet::new()
 }
 
 pub fn fill(buffer: &mut [u8]) {

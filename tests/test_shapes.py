@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -107,8 +107,72 @@ def test_errors(m: ModuleType, tmp_path: Path) -> None:
         m.Level.from_str("?")
     with pytest.raises(m.RustError):
         m.read_text(tmp_path / "missing")
-    with pytest.raises(OverflowError):
-        m.divide(2**40, 1)
+
+
+def message(error: type[Exception], call: Callable[[], object]) -> str:
+    """Return what exactly this exception says, and not a subclass of it."""
+    with pytest.raises(error) as caught:
+        call()
+    assert caught.type is error
+    return str(caught.value)
+
+
+def test_arguments_that_do_not_fit(m: ModuleType) -> None:
+    wrong = "argument 'a' expects int (-2147483648 to 2147483647): "
+    assert message(TypeError, lambda: m.divide("1", 1)).startswith(wrong)
+    assert message(OverflowError, lambda: m.divide(2**40, 1)).startswith(wrong)
+    text = message(OverflowError, lambda: m.containers([], {"a": -1}, set()))
+    assert text.startswith("argument 'ages' expects dict[str, int] (0 to 4294967295)")
+    text = message(TypeError, lambda: m.total_area([m.Shape.Empty, 1]))
+    assert text.startswith("argument 'shapes' expects Sequence[Shape]: ")
+    text = message(ValueError, lambda: m.shout("\ud800"))
+    assert text.startswith("argument 'text' expects str: ")
+    text = message(ValueError, lambda: m.twice(datetime.timedelta(-1)))
+    assert text.startswith("argument 'wait' expects timedelta (not negative): ")
+    text = message(TypeError, lambda: m.next_day(datetime.datetime(2020, 1, 1)))
+    assert "expects datetime (with a timezone, from 1970 on)" in text
+    assert "'suffix' expects str | None" in message(
+        TypeError, lambda: m.Point.ORIGIN.label("", 1)
+    )
+    point = m.Point(0.0, 0.0, None, "")
+    text = message(OverflowError, lambda: setattr(point, "lambda_", 2**40))
+    assert text.startswith("argument 'lambda_' expects int | None (")
+    text = message(RuntimeError, lambda: point.drain_into(point))
+    assert text.startswith("argument 'other' is already in use")
+
+
+def test_errors_of_the_caller_pass_through(m: ModuleType) -> None:
+    class Odd:
+        def __init__(self, error: Exception) -> None:
+            self.error = error
+
+        def __index__(self) -> int:
+            raise self.error
+
+    with pytest.raises(KeyError, match="mine"):
+        m.divide(Odd(KeyError("mine")), 1)
+    with pytest.raises(ValueError, match="argument 'a' .*mine") as error:
+        m.divide(Odd(ValueError("mine")), 1)
+    assert repr(error.value.__cause__) == "ValueError('mine')"
+
+
+def test_small_floats_do_not_turn_into_infinity(m: ModuleType) -> None:
+    assert m.half(1.0, [2.0], [3.0, 4.0]) == 5.0
+    assert m.half(float("inf"), [], [0.0, 0.0]) == float("inf")
+    calls = (
+        lambda: m.half(1e300, [], [0.0, 0.0]),
+        lambda: m.half(0.0, [1e300], [0.0, 0.0]),
+        lambda: m.half(0.0, [], [0.0, 1e300]),
+    )
+    for call in calls:
+        assert "32 bits" in message(OverflowError, call)
+
+
+def test_results_that_do_not_fit(m: ModuleType) -> None:
+    day = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    assert m.next_day(day) == day + datetime.timedelta(1)
+    for call in (m.forever, m.moon_landing):
+        assert message(m.RustError, call).startswith("Python can't hold what the Rust")
 
 
 def test_panic_is_an_ordinary_exception(
@@ -136,9 +200,9 @@ def test_containers_and_std_types(m: ModuleType, tmp_path: Path) -> None:
 
 def test_fixed_lengths(m: ModuleType) -> None:
     assert m.sum_key(b"\x01\x01\x01\x01", [2, 3]) == 11
-    with pytest.raises(ValueError, match="expected 4 bytes, got 1"):
+    with pytest.raises(ValueError, match="'key' expects 4 bytes, got 1"):
         m.sum_key(b"\x01", [2, 3])
-    with pytest.raises(ValueError, match="expected 2 items, got 3"):
+    with pytest.raises(ValueError, match="'weights' expects 2 items, got 3"):
         m.sum_key(b"\x01\x01\x01\x01", [1, 2, 3])
 
 
@@ -213,6 +277,7 @@ def test_everything_left_out_is_explained(built: Path) -> None:
             "View",
             "view",
         },
+        "Uses a type that has no Python counterpart yet:": {"groups", "pairs"},
         "Can't be moved between threads, which Python needs:": {"Shared"},
         "Needs a type that was left out:": {"unwrap_shared"},
         "Can crash Python if used wrongly:": {"peek"},

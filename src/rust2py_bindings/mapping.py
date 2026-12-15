@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -45,6 +46,11 @@ _STD_TYPES = {
         "_datetime.datetime",
     ),
 }
+# What else Rust wants from a value of the right Python type.
+_LIMITS = {
+    "std::time::Duration": "not negative",
+    "std::time::SystemTime": "with a timezone, from 1970 on",
+}
 _MAPS = {"HashMap", "BTreeMap"}
 _SETS = {"HashSet", "BTreeSet"}
 
@@ -69,6 +75,9 @@ _ANNOTATIONS = {
     "std::path::PathBuf": PATH_ANNOTATION,
     "f64": "float",
 }
+_F32_LIST = "{}.into_iter().map(|v| v.0).collect::<Vec<f32>>()"
+# Python refuses these as keys, also inside a tuple.
+_UNHASHABLE = re.compile(r"\b(?:list|dict|set)\[")
 _RNG_TRAITS = {"CryptoRng", "CryptoRngCore", "RngCore", "Rng", "RngExt"} | {
     "TryCryptoRng",
     "TryRngCore",
@@ -125,6 +134,19 @@ class Value:
     def apply(self, value: str) -> str:
         """Return the conversion applied to a piece of Rust code."""
         return self.expr.replace("{}", value)
+
+    @property
+    def expected(self) -> str:
+        """What an argument should be, for the message when it's something else."""
+        text = re.sub(r"\b_\w+\.", "", self.python)
+        limits = [limit for name, limit in _LIMITS.items() if name in self.rust]
+        sizes = set(re.findall(r"\b([iu])(8|16|32|64)\b", self.rust))
+        if len(sizes) == 1 and re.search(r"\bint\b", text):
+            ((sign, bits),) = sizes
+            count = 1 << int(bits)
+            low = -count // 2 if sign == "i" else 0
+            limits.append(f"{low} to {low + count - 1}")
+        return f"{text} ({', '.join(limits)})" if limits else text
 
 
 @dataclass(frozen=True)
@@ -251,6 +273,8 @@ class Mapper:
                 return self._instance(data["id"], "{}.inner.clone()")
             if (value := self._std_argument(data, scope)) is not None:
                 return value
+        if rust_type == {"primitive": "f32"}:
+            return Value("R2pF32", "{}.0", "float")
         return self.owned(rust_type, scope, argument=True)
 
     def _std_argument(self, data: Json, scope: Scope) -> Value | None:
@@ -316,6 +340,8 @@ class Mapper:
         if path is not None and path["id"] in self.classes:
             inner = self._instance(path["id"], "{}.inner.clone()")
             expr = f"{{}}.iter().map(|v| {inner.apply('v')}).collect::<Vec<_>>()"
+        elif element == {"primitive": "f32"}:
+            inner, expr = self.argument(element, scope), _F32_LIST
         else:
             inner, expr = self.owned(element, scope, argument=True), "{}"
         return Value(
@@ -325,11 +351,16 @@ class Mapper:
     def _array(self, data: Json, scope: Scope, expr: str) -> Value:
         # The length is left to inference: it may be a constant we can't name.
         if data["type"] == {"primitive": "u8"}:
-            return Value("&[u8]", expr.replace("{}", "r2p_bytes({})?"), "bytes")
-        inner = self.owned(data["type"], scope, argument=True)
+            made = "r2p_bytes({}, stringify!({}))?"
+            return Value("&[u8]", expr.replace("{}", made), "bytes")
+        if self.resolve(data["type"], scope) == {"primitive": "f32"}:
+            inner, items = self.argument(data["type"], scope), _F32_LIST
+        else:
+            inner, items = self.owned(data["type"], scope, argument=True), "{}"
+        made = f"r2p_array({items}, stringify!({{}}))?"
         return Value(
             f"Vec<{inner.rust}>",
-            expr.replace("{}", "r2p_array({})?"),
+            expr.replace("{}", made),
             f"_abc.Sequence[{inner.python}]",
         )
 
@@ -417,6 +448,8 @@ class Mapper:
         parts = [self._owned(part, scope, arg, depth + 1) for part in given_types]
         inner = ", ".join(part.rust for part in parts)
         names = [part.python for part in parts]
+        if not arg and std[-1] in _MAPS | _SETS and _UNHASHABLE.search(names[0]):
+            raise Unsupported(Reason.TYPE)
         if std[-1] == "Option":
             return Value(f"Option<{inner}>", "{}", f"{names[0]} | None")
         if std[-1] == "Vec":
