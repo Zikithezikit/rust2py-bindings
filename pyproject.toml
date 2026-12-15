@@ -49,3 +49,5 @@ files = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers -m 'not crates'"
+markers = ["crates: wraps real crates from crates.io, takes minutes"]
