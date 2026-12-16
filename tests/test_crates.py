@@ -26,7 +26,8 @@ WORKING = {
         assert (v.major, str(v)) == (1, "1.2.3-rc.1")
         assert v < m.Version(1, 2, 3) and hash(v) == hash(m.Version.parse(str(v)))
         assert m.VersionReq.parse("^1.2").matches(m.Version(1, 9, 0))
-        raises(m.RustError, m.Version.parse, "one")
+        error = raises(m.RustError, m.Version.parse, "one")
+        assert error.kind is None and isinstance(error.error, m.Error)
     """,
     "strsim@0.11.1": """
         assert m.levenshtein("kitten", "sitting") == 3
@@ -43,12 +44,17 @@ WORKING = {
     """,
     "hex@0.4.3": """
         assert m.encode(b"\\x00\\xff") == "00ff" and m.decode(b"00ff") == b"\\x00\\xff"
-        raises(m.RustError, m.decode, b"0g")
+        error = raises(m.RustError, m.decode, b"0g")
+        assert error.kind == "InvalidHexCharacter"
+        assert isinstance(error.error, m.FromHexError) and error.__cause__ is None
     """,
     "humantime@2.4.0": """
         import datetime
         assert m.parse_duration("2h 5m") == datetime.timedelta(minutes=125)
         assert str(m.format_duration(datetime.timedelta(minutes=125))) == "2h 5m"
+        assert raises(m.RustError, m.parse_duration, "2 parsecs").kind == "UnknownUnit"
+        error = raises(ValueError, m.format_duration, datetime.timedelta(-1))
+        assert "timedelta (not negative)" in str(error)
     """,
     "rust_decimal@1.43.0": """
         a, b = m.Decimal.from_str("0.1"), m.Decimal.from_str("0.2")
@@ -59,7 +65,7 @@ WORKING = {
         assert m.Regex("a+").is_match("caat") and m.escape("a.b") == r"a\\.b"
         assert m.Regex("(?P<y>[0-9]+)").replace_all("in 1999", "<$y>") == "in <1999>"
         assert m.bytes.Regex("a").is_match(b"cat")
-        raises(m.RustError, m.Regex, "(")
+        assert raises(m.RustError, m.Regex, "(").kind == "Syntax"
     """,
     "url@2.5.9": """
         u = m.Url.parse("https://user@example.com:8080/a?b#c")
@@ -128,6 +134,7 @@ def raises(kind, call, *args):
         call(*args)
     except kind as error:
         assert isinstance(error, Exception) and str(error)
+        return error
     else:
         raise AssertionError("did not raise")
 """
