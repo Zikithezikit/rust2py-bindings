@@ -139,7 +139,10 @@ fn r2p_maybe_in<'a, 'py, T: FromPyObject<'a, 'py>>(
 #[cold]
 fn r2p_refuse(py: Python<'_>, error: PyErr, name: &str, expected: &str) -> PyErr {
     let kind = error.get_type(py);
-    let text = format!("argument '{name}' expects {expected}: {}", error.value(py));
+    let found = error.value(py).to_string();
+    let text = format!("argument '{name}' expects {expected}: {found}");
+    // PyO3 says this of an object that is borrowed. Python code has a traceback.
+    let in_use = found.starts_with("Already ") && error.traceback(py).is_none();
     let refused = if kind.is(py.get_type::<PyTypeError>()) {
         PyTypeError::new_err(text)
     } else if kind.is(py.get_type::<PyOverflowError>()) {
@@ -148,7 +151,7 @@ fn r2p_refuse(py: Python<'_>, error: PyErr, name: &str, expected: &str) -> PyErr
         || error.is_instance_of::<PyUnicodeError>(py)
     {
         PyValueError::new_err(text)
-    } else if kind.is(py.get_type::<PyRuntimeError>()) {
+    } else if kind.is(py.get_type::<PyRuntimeError>()) && in_use {
         PyRuntimeError::new_err(format!(
             "argument '{name}' is already in use, by this call or by another thread"
         ))

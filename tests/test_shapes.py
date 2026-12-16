@@ -206,6 +206,14 @@ def test_errors_of_the_caller_pass_through(m: ModuleType) -> None:
     with pytest.raises(ValueError, match="argument 'a' .*mine") as error:
         m.divide(Odd(ValueError("mine")), 1)
     assert repr(error.value.__cause__) == "ValueError('mine')"
+    # Only an object that is in use is reported as one.
+    assert message(RuntimeError, lambda: m.divide(Odd(RuntimeError("mine")), 1)) == (
+        "mine"
+    )
+    borrowed = "Already borrowed"  # What PyO3 says, here said by the caller.
+    assert message(RuntimeError, lambda: m.divide(Odd(RuntimeError(borrowed)), 1)) == (
+        borrowed
+    )
 
 
 def test_small_floats_do_not_turn_into_infinity(m: ModuleType) -> None:
