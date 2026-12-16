@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
@@ -47,13 +48,46 @@ fn r2p_failure(
     py: Python<'_>,
     text: &str,
     kind: Option<&str>,
+    cause: Option<PyErr>,
     object: Option<Py<PyAny>>,
 ) -> PyErr {
     let error = r2p_error(text);
+    error.set_cause(py, cause);
     // If these fail, the message still gets through.
     let _ = error.value(py).setattr("kind", kind);
     let _ = error.value(py).setattr("error", object);
     error
+}
+
+type R2pError = dyn std::error::Error + 'static;
+
+/// Finds the kind of an error, and the error that caused it.
+fn r2p_look(error: &R2pError) -> (Option<String>, Option<&R2pError>) {
+    for look in R2P_LOOKS {
+        if let Some((kind, inner)) = look(error) {
+            return (kind.map(str::to_string), inner.or_else(|| error.source()));
+        }
+    }
+    let io = error.downcast_ref::<std::io::Error>();
+    (io.map(|io| format!("{:?}", io.kind())), error.source())
+}
+
+/// Makes a chain of exceptions out of the errors behind an error.
+fn r2p_cause(py: Python<'_>, error: &R2pError) -> Option<PyErr> {
+    let mut chain = Vec::new();
+    let mut next = r2p_look(error).1;
+    while let Some(error) = next {
+        // An error that causes itself would never end.
+        if chain.len() == 16 {
+            break;
+        }
+        let (kind, inner) = r2p_look(error);
+        chain.push((error.to_string(), kind));
+        next = inner;
+    }
+    chain.into_iter().rev().fold(None, |cause, (text, kind)| {
+        Some(r2p_failure(py, &text, kind.as_deref(), cause, None))
+    })
 }
 
 fn r2p_object<T>(py: Python<'_>, value: T) -> Option<Py<PyAny>>
@@ -199,6 +233,22 @@ fn r2p_order<T: PartialOrd>(a: &T, b: &T, op: CompareOp) -> Option<bool> {
 }
 """
 
+_MODULE = """\
+/// The error types of the crate that `r2p_look` knows.
+const R2P_LOOKS: &[fn(&R2pError) -> Option<(Option<&'static str>, Option<&R2pError>)>] =
+    &[NAMES];
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Panics become exceptions, so don't print them as well.
+    std::panic::set_hook(Box::new(|_| {}));
+    let error = m.py().get_type::<RustError>();
+    error.setattr("kind", m.py().None())?;
+    error.setattr("error", m.py().None())?;
+    m.add("RustError", error)?;
+    m.add("RustPanic", m.py().get_type::<RustPanic>())?;
+"""
+
 _STUB_HEADER = f"""\
 # {MARKER}
 import builtins as _builtins
@@ -208,6 +258,10 @@ import os as _os
 import pathlib as _pathlib
 import typing as _typing
 
+_Kind = _typing.Literal[
+KINDS
+]
+
 class RustError(Exception):
     \"\"\"The Rust code reported an error, or returned what Python can't hold.
 
@@ -216,13 +270,25 @@ class RustError(Exception):
         error: The crate's own error object, if Python can hold it.
     \"\"\"
 
-    kind: _builtins.str | None
+    kind: _Kind | None
     error: _builtins.object
 
 class RustPanic(RustError):
     \"\"\"The Rust code hit a bug and stopped.\"\"\"
 """
 
+# What Rust 1.99 and 1.100 call I/O errors. One can be behind any error.
+_IO_KINDS = (
+    "AddrInUse AddrNotAvailable AlreadyExists ArgumentListTooLong BrokenPipe "
+    "ConnectionAborted ConnectionRefused ConnectionReset CrossesDevices Deadlock "
+    "DirectoryNotEmpty ExecutableFileBusy FileTooLarge FilesystemLoop "
+    "HostUnreachable InProgress InputOutputError Interrupted InvalidData "
+    "InvalidFilename InvalidInput IsADirectory NetworkDown NetworkUnreachable "
+    "NotADirectory NotConnected NotFound NotSeekable Other OutOfMemory "
+    "PermissionDenied QuotaExceeded ReadOnlyFilesystem ResourceBusy "
+    "StaleNetworkFileHandle StorageFull TimedOut TooManyLinks TooManyOpenFiles "
+    "Uncategorized UnexpectedEof Unsupported WouldBlock WriteZero "
+).split()
 _BUILTINS = (
     "bool",
     "bytes",
@@ -255,6 +321,8 @@ def rust_source(
         lines.append(rng)
     owners: dict[int, str] = {}
 
+    bindings = list(bindings)
+    looks = [item for item in bindings if item.kind == "look"]
     classes, members, rest = _grouped(bindings)
     present = {item.owner for item in classes}
 
@@ -274,19 +342,10 @@ def rust_source(
         for member in members.get(item.owner, []):
             emit(f"    {member.rust}", member.key)
         emit("}", item.key)
-    for item in rest:
+    for item in [*looks, *rest]:
         emit(item.rust, item.key)
-    lines += [
-        "#[pymodule]",
-        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {",
-        "    // Panics become exceptions, so don't print them as well.",
-        "    std::panic::set_hook(Box::new(|_| {}));",
-        "    let error = m.py().get_type::<RustError>();",
-        '    error.setattr("kind", m.py().None())?;',
-        '    error.setattr("error", m.py().None())?;',
-        '    m.add("RustError", error)?;',
-        '    m.add("RustPanic", m.py().get_type::<RustPanic>())?;',
-    ]
+    names = ", ".join(item.rust[3 : item.rust.index("(")] for item in looks)
+    lines += _MODULE.replace("NAMES", names).splitlines()
     for item in classes:
         assert item.owner is not None
         wrapper = wrapper_name(item.owner)
@@ -307,6 +366,8 @@ def _grouped(
     members: dict[int, list[Binding]] = {}
     rest: list[Binding] = []
     for binding in bindings:
+        if binding.kind == "look":
+            continue  # Only Rust code uses these.
         if binding.kind == "class":
             classes.append(binding)
         elif binding.owner is not None:
@@ -318,9 +379,14 @@ def _grouped(
 
 def stub_source(bindings: Iterable[Binding]) -> str:
     """Write the stub of the native module."""
+    bindings = list(bindings)
     classes, members, rest = _grouped(bindings)
     module_names = {item.name for item in [*classes, *rest]}
-    lines = _STUB_HEADER.splitlines()
+    # Type checkers then notice when a new version of the crate renames one.
+    found = (re.findall(r'=> Some\("(\w+)"\)', item.rust) for item in bindings)
+    kinds = sorted({*_IO_KINDS, *itertools.chain(*found)})
+    listed = "\n".join(f'    "{kind}",' for kind in kinds)
+    lines = _STUB_HEADER.replace("KINDS", listed).splitlines()
     for item in classes:
         assert item.owner is not None
         own = members.get(item.owner, [])

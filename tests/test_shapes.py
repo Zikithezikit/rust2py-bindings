@@ -3,6 +3,7 @@
 import datetime
 import functools
 import importlib
+import os
 import subprocess
 import sys
 import threading
@@ -132,6 +133,32 @@ def test_telling_errors_apart(m: ModuleType, tmp_path: Path) -> None:
     assert (error.kind, error.error) == (None, None)
     error = caught(m.divide, 1, 0)
     assert (error.kind, error.error) == (None, None)
+
+
+def test_errors_behind_an_error(m: ModuleType, tmp_path: Path) -> None:
+    def chain(text: str | None, nested: int = 0) -> list[tuple[str | None, str]]:
+        file = tmp_path / "shape"
+        if text is not None:
+            file.write_text(text)
+        with pytest.raises(m.RustError) as caught:
+            m.load(file, nested)
+        found, error = [], caught.value
+        while error is not None:
+            assert type(error) is m.RustError
+            found.append((error.kind, str(error)))
+            error = error.__cause__
+        return found
+
+    top = "can't load the shape"
+    first, second = chain(None)
+    assert first == ("Io", top) and second[0] == "NotFound"
+    assert chain("-1") == [("Shape", top), ("Negative", "size -1 is negative")]
+    assert chain("") == [("Hidden", top), ("Empty", "the file is empty")]
+    assert chain("?") == [("Number", top), (None, "invalid float literal")]
+    assert [kind for kind, _ in chain("-1", 2)] == [
+        *("Nested", "Nested", "Shape", "Negative")
+    ]
+    assert len(chain("-1", 200)) == 17  # It has to end somewhere.
 
 
 def message(error: type[Exception], call: Callable[[], object]) -> str:
@@ -298,6 +325,24 @@ def test_stub_passes_a_type_checker(built: Path) -> None:
     assert result.returncode == 0, result.stdout
 
 
+def test_type_checkers_know_every_kind(built: Path, tmp_path: Path) -> None:
+    script = tmp_path / "script.py"
+    script.write_text(
+        "from shapes_rs import RustError\n"
+        "def check(error: RustError) -> None:\n"
+        "    assert error.kind != 'Negative' and error.kind != 'Empty'\n"
+        "    assert error.kind != 'NotFound' and error.kind is not None\n"
+        "    assert error.kind != 'Negativ'\n"
+    )
+    command = [sys.executable, "-m", "mypy", "--strict", str(script)]
+    path = {**os.environ, "MYPYPATH": str(built / "site")}
+    result = subprocess.run(
+        command, capture_output=True, text=True, cwd=tmp_path, env=path
+    )
+    assert "Found 1 error" in result.stdout, result.stdout
+    assert "script.py:5" in result.stdout
+
+
 def test_everything_left_out_is_explained(built: Path) -> None:
     reasons: dict[str, set[str]] = {}
     reason = ""
@@ -311,7 +356,9 @@ def test_everything_left_out_is_explained(built: Path) -> None:
             "View",
             "view",
         },
-        "Uses a type that has no Python counterpart yet:": {"groups", "pairs"},
+        "Uses a type that has no Python counterpart yet:": {
+            *("groups", "pairs", "LoadError.Io", "LoadError.Number")
+        },
         "Can't be moved between threads, which Python needs:": {"Shared", "Tangled"},
         "Needs a type that was left out:": {"unwrap_shared"},
         "Can crash Python if used wrongly:": {"peek"},
@@ -323,7 +370,10 @@ def test_everything_left_out_is_explained(built: Path) -> None:
             "Point.x_mut",
             "Node.leaked",
         },
-        "Needs a copy of a value that can't be copied:": {"Counter.consume"},
+        "Needs a copy of a value that can't be copied:": {
+            *("Counter.consume", "LoadError.Shape", "LoadError.Nested"),
+            "LoadError.Hidden",
+        },
     }
 
 

@@ -127,6 +127,7 @@ A `RustError` also says which error it is, so you don't have to search its text:
 
 - `error.kind` is the name of the variant if the crate's error is an enum, and for I/O errors a name such as `"NotFound"`. Otherwise it's `None`.
 - `error.error` is the crate's own error object, with its fields and methods. It's `None` if Python can't hold it.
+- `error.__cause__` is the error behind this one, if there is one. It's a `RustError` too, with its own `kind` and its own cause, but without an object.
 
 ```python
 except mycrate.RustError as error:
@@ -134,7 +135,11 @@ except mycrate.RustError as error:
         ...
     elif isinstance(error.error, mycrate.LimitError):
         print("At most", error.error.limit)
+    elif error.kind == "Io":
+        print("Can't read it:", error.__cause__)
 ```
+
+The names come from the crate, and a new major version may rename them. The stubs list all of them, so a type checker such as mypy in strict mode points out a name that doesn't exist.
 
 A few crashes can't become an exception, because Rust ends the whole process: running out of memory, endless recursion, and crates that abort on purpose.
 

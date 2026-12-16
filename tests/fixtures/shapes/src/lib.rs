@@ -204,6 +204,58 @@ pub fn untie(strings: u8) -> Result<u8, Tangled> {
     Err(Tangled::Knot(Rc::new(strings)))
 }
 
+/// Only ever inside of another error, so Python never gets one.
+#[derive(Debug)]
+pub enum HiddenError {
+    Empty,
+}
+
+impl fmt::Display for HiddenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the file is empty")
+    }
+}
+
+impl std::error::Error for HiddenError {}
+
+/// Wraps other errors, with and without telling Rust about it.
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    Shape { place: u8, why: ShapeError },
+    Hidden(HiddenError),
+    Number(std::num::ParseFloatError),
+    Nested(Box<LoadError>),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("can't load the shape")
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LoadError::Number(error) => Some(error),
+            LoadError::Nested(error) => Some(&**error),
+            _ => None,
+        }
+    }
+}
+
+pub fn load(path: &Path, nested: u8) -> Result<Shape, LoadError> {
+    if nested > 0 {
+        return load(path, nested - 1).map_err(|error| LoadError::Nested(Box::new(error)));
+    }
+    let text = std::fs::read_to_string(path).map_err(LoadError::Io)?;
+    if text.is_empty() {
+        return Err(LoadError::Hidden(HiddenError::Empty));
+    }
+    let radius = text.parse().map_err(LoadError::Number)?;
+    circle(radius).map_err(|why| LoadError::Shape { place: 1, why })
+}
+
 pub fn total_area(shapes: &[Shape]) -> f64 {
     shapes.iter().map(Shape::area).sum()
 }
