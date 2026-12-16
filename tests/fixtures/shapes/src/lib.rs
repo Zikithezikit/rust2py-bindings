@@ -318,6 +318,27 @@ pub fn half(size: f32, more: &[f32], pair: [f32; 2]) -> f32 {
     (size + more.iter().sum::<f32>() + pair[0] + pair[1]) / 2.0
 }
 
+/// Give back a part of what they were given.
+pub fn trim(numbers: &[f32]) -> &[f32] {
+    &numbers[..numbers.len().min(2)]
+}
+
+pub fn pick<'a>(first: Option<&'a f32>, both: Option<&'a (f32, f32)>) -> Option<&'a f32> {
+    first.or(both.map(|both| &both.1))
+}
+
+pub fn tail(bytes: &[u8; 4]) -> &[u8] {
+    &bytes[2..]
+}
+
+pub fn unbox(number: Box<Option<&f32>>) -> f32 {
+    number.copied().unwrap_or(0.0)
+}
+
+pub fn count(words: Option<&[&str]>, shapes: Option<&[Shape]>) -> usize {
+    words.map_or(0, <[&str]>::len) + shapes.map_or(0, <[Shape]>::len)
+}
+
 /// Small floats wherever they can hide.
 pub fn hidden(
     pair: (f32, u8),

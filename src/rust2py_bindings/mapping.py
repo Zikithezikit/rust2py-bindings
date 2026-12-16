@@ -122,6 +122,8 @@ class Value:
         python: The annotation for the stub.
         uses: Ids of the crate's own types that are involved.
         hidden: True for an argument that is filled in instead of asked for.
+        prepare: A conversion to keep in a variable before ``expr`` borrows from
+            it. What a function returns may borrow from its arguments.
     """
 
     rust: str
@@ -129,6 +131,7 @@ class Value:
     python: str
     uses: frozenset[int] = frozenset()
     hidden: bool = False
+    prepare: str = "{}"
 
     def apply(self, value: str) -> str:
         """Return the conversion applied to a piece of Rust code."""
@@ -257,6 +260,18 @@ class Mapper:
         Raises:
             Unsupported: If Python can't supply such a value.
         """
+        value = self._argument(rust_type, scope)
+        made = value.expr[1:]
+        if (
+            value.expr.startswith("&")
+            and not value.expr.startswith("&mut ")
+            and made not in ("{}", "{}.inner")
+            and not value.hidden
+        ):
+            return replace(value, prepare=made, expr="&{}")
+        return value
+
+    def _argument(self, rust_type: Json, scope: Scope) -> Value:
         rust_type = self.resolve(rust_type, scope)
         kind, data = next(iter(rust_type.items()))
         if kind == "borrowed_ref":
@@ -280,7 +295,7 @@ class Mapper:
         if std[0] not in ("alloc", "core") or not args:
             return None
         if std[-1] == "Box":
-            return _wrap(self.argument(args[0], scope), "Box::new({})")
+            return _wrap(self._argument(args[0], scope), "Box::new({})")
         if std[-1] == "Cow":
             return _wrap(self._reference({"type": args[0]}, scope), "({}).into()")
         if std[-1] == "Option":
@@ -358,22 +373,35 @@ class Mapper:
         )
 
     def _optional_argument(self, inner_type: Json, scope: Scope) -> Value:
-        inner = self.argument(inner_type, scope)
+        inner = self._argument(inner_type, scope)
+        # Whatever it keeps in a variable, in here it has to happen in one go.
+        whole = inner.expr.replace("{}", inner.prepare)
+        inner = replace(inner, expr=whole, prepare="{}")
         if inner.hidden or "?" in inner.expr:
             raise Unsupported(Reason.TYPE)
-        expr = "{}"
-        if inner.uses:
-            if "&mut" in inner.expr:
-                raise Unsupported(Reason.CHANGES_ARGUMENT)
+        if "&mut" in inner.expr:
+            raise Unsupported(Reason.CHANGES_ARGUMENT)
+        prepare, expr = "{}", "{}"
+        borrow = ".as_deref()" if self._is_view(inner_type, scope) else ".as_ref()"
+        if inner.expr == "&{}":
+            expr = "{}" + borrow
+        elif inner.expr == "&{}.inner":
+            expr = "{}.as_ref().map(|v| &v.inner)"
+        elif inner.expr.startswith("&"):
+            made = inner.expr[1:].replace("{}", "v")
+            # A list of `&str` borrows from the list of `String` it is made of.
+            source = "{}.as_ref()" if "String::as_str" in made else "{}"
+            prepare, expr = f"{source}.map(|v| {made})", "{}" + borrow
+        elif inner.uses:
             expr = f"{{}}.as_ref().map(|v| {inner.apply('v')})"
-        elif inner.expr.startswith("&{}"):
-            # Convert first: a reference can't outlive the closure that makes it.
-            expr = _inside_option(replace(inner, expr=inner.expr[1:]))
-            expr += ".as_deref()" if self._is_view(inner_type, scope) else ".as_ref()"
-        elif inner.expr != "{}":
-            expr = f"{{}}.map(|v| {inner.apply('v')})"
+        else:
+            expr = _inside_option(inner)
         return Value(
-            f"Option<{inner.rust}>", expr, f"{inner.python} | None", inner.uses
+            f"Option<{inner.rust}>",
+            expr,
+            f"{inner.python} | None",
+            inner.uses,
+            prepare=prepare,
         )
 
     def _is_view(self, rust_type: Json, scope: Scope) -> bool:
@@ -675,14 +703,12 @@ def _wrap(value: Value, outer: str) -> Value:
     """Apply an expression to a value after its own conversion."""
     if value.expr.startswith("&"):
         return value
-    expr = outer.replace("{}", value.expr)
-    return Value(value.rust, expr, value.python, value.uses, value.hidden)
+    return replace(value, expr=outer.replace("{}", value.expr))
 
 
 def _wrap_input(value: Value, first: str) -> Value:
     """Apply an expression to a value before its own conversion."""
-    expr = value.apply(first)
-    return Value(value.rust, expr, value.python, value.uses, value.hidden)
+    return replace(value, expr=value.apply(first))
 
 
 def _substitute(rust_type: Any, names: Mapping[str, Json], depth: int) -> Any:

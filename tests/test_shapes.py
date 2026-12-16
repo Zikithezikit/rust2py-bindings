@@ -229,6 +229,16 @@ def test_small_floats_do_not_turn_into_infinity(m: ModuleType) -> None:
         assert "32 bits" in message(OverflowError, call)
 
 
+def test_results_that_borrow_from_arguments(m: ModuleType) -> None:
+    assert m.trim([1.0, 2.0, 3.0]) == [1.0, 2.0]
+    assert (m.pick(1.0, None), m.pick(None, (2.0, 3.0)), m.pick()) == (1.0, 3.0, None)
+    assert m.tail(b"abcd") == b"cd"
+    assert (m.count(), m.count(["a", "b"], [m.Shape.Empty])) == (0, 3)
+    assert (m.unbox(None), m.unbox(1.5)) == (0.0, 1.5)
+    assert "32 bits" in message(OverflowError, lambda: m.trim([1e300]))
+    assert "32 bits" in message(OverflowError, lambda: m.pick(None, (0.0, 1e300)))
+
+
 def test_results_that_do_not_fit(m: ModuleType) -> None:
     day = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
     assert m.next_day(day) == day + datetime.timedelta(1)

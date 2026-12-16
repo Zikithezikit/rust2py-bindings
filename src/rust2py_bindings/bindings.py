@@ -125,8 +125,16 @@ def _take(name: str, value: Value, python: str) -> tuple[str, str]:
     return (
         f"{name}: {given}",
         f"let {mutable}{name}: {value.rust} = "
-        f"{read}({name}, {rust_string(python)}, {rust_string(value.expected)})?; ",
+        f"{read}({name}, {rust_string(python)}, {rust_string(value.expected)})?; "
+        + _prepare(name, value),
     )
+
+
+def _prepare(name: str, value: Value) -> str:
+    """Return code that keeps what an argument is made into, if it is borrowed."""
+    if value.prepare == "{}":
+        return ""
+    return f"let {name} = {value.prepare.replace('{}', name)}; "
 
 
 @dataclass(frozen=True)
@@ -557,6 +565,7 @@ class _Planner:
         # A setter always gets a value, also when it's None.
         read = f"let {name}: {value.rust} = r2p_in({name}, "
         read += f"{rust_string(python)}, {rust_string(value.expected)})?; "
+        read += _prepare(name, value)
         self._add(
             Binding(
                 key=f"{key} (assignment)",
