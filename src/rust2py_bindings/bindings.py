@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -35,8 +36,13 @@ RESERVED = ("RustError", "RustPanic")
 
 # How generated code makes the object behind an error. The group is its class.
 ERROR_OBJECT = re.compile(r"r2p_object\(r2p_py, C(\d+) \{ inner: r2p_e \}\)")
-# The code that looks for what caused an error.
-_CAUSE = "r2p_cause(r2p_py, &r2p_e)"
+# The documentation of an item, which may say anything, as the generated code has it.
+_DOCS = re.compile(r'#\[doc = "(?:[^"\\]|\\.)*"\]')
+# Types that can't be asked what is behind them: they may hold borrowed data.
+_NOT_STATIC = re.compile(
+    r'"(lifetime|borrowed_ref|generic|impl_trait|qualified_path|dyn_trait'
+    r'|raw_pointer)":'
+)
 # If a crate gives them all the same method, the first gets the plain name.
 _TEXT_TYPES: dict[str, Json] = {
     "str": {"primitive": "str"},
@@ -81,7 +87,7 @@ class Binding:
     @cached_property
     def raises(self) -> frozenset[int]:
         """Ids of the classes whose objects come with its errors."""
-        return frozenset(map(int, ERROR_OBJECT.findall(self.rust)))
+        return frozenset(map(int, ERROR_OBJECT.findall(_DOCS.sub("", self.rust))))
 
     @property
     def is_useful(self) -> bool:
@@ -250,12 +256,14 @@ class _Planner:
                 )
         for item in self.mapper.classes.values():
             self._class(item)
-            self._look(item)
         for item in self.crate.functions:
             scope = Scope(module=item.module)
             self._function(item, _label(item), item.path, scope, str(item.id))
         for rust, rust_type in _TEXT_TYPES.items():
             self._extensions(rust, rust_type)
+        # By now it is known which types the crate reports as errors.
+        for item in self._types():
+            self._look(item)
         for item in self.crate.constants:
             self._constant(item)
         for name in self.crate.external:
@@ -698,7 +706,7 @@ class _Planner:
         try:
             failure = self._failure(self._associated(impl, "Err"), scope)
         except Unsupported:
-            failure = _map_error(None)
+            failure = _map_error(None, "(None, None)")
         result = self.mapper.instance(item.id)
         made = f"<{item.path} as std::str::FromStr>::from_str(text){failure}?"
         call = _Call((("text", Value("&str", "{}", "str")),), result, "", made)
@@ -864,27 +872,37 @@ class _Planner:
             return Value("()", "{}", "None"), f"{called}; ", "()"
         output = self.mapper.resolve(output, scope)
         path = output.get("resolved_path")
-        failure = ""
-        if path is not None and path["path"].split("::")[-1] == "Result":
-            # `io::Result<T>` and the like leave out the error, `fmt::Result` both.
-            args = type_args(path)
-            output = args[0] if args else {"tuple": []}
-            if len(args) > 1:
-                failure = self._failure(args[1], scope) + "?"
-            else:
-                failure = self._io_error(path) + "?"
-        value = self.mapper.result(output, scope)
-        return value, f"let v = {called}{failure}; ", "v"
+        if path is None or path["path"].split("::")[-1] != "Result":
+            return self.mapper.result(output, scope), f"let v = {called}; ", "v"
+        # `io::Result<T>` and the like leave out the error, `fmt::Result` both.
+        args = type_args(path)
+        # First, so that a function that is left out doesn't count as raising it.
+        value = self.mapper.result(args[0] if args else {"tuple": []}, scope)
+        if len(args) > 1:
+            failure = self._failure(args[1], scope)
+        else:
+            # Nothing says what the error is, only whether it could borrow.
+            borrows = _NOT_STATIC.search(json.dumps(path)) is not None
+            static = self._is_io(path, "Result") or not borrows
+            failure = _map_error("{}", _BEHIND if static else "(None, None)")
+        return value, f"let v = {called}{failure}?; ", "v"
 
     def _failure(self, error_type: Json, scope: Scope) -> str:
         """Return code that turns a Rust error into an exception."""
         error_type = self.mapper.resolve(error_type, scope)
         if error_type == {"tuple": []}:
-            return _map_error(None)
+            return _map_error(None, "(None, None)")
         path = error_type.get("resolved_path")
+        if path is not None and path["path"].split("::")[-1] == "Box":
+            boxed = self._boxed(type_args(path), scope)
+            if boxed:
+                return boxed
+        behind = _BEHIND
+        if _NOT_STATIC.search(json.dumps(error_type)):
+            behind = "(None, None)"
         item = self.crate.types.get(path["id"]) if path else None
         if item is None:
-            return self._io_error(path)
+            return _map_error("{}", behind)
         self.plan.errors.add(item.id)
         impls = [i for i, _ in self.crate.impls(item) if i["trait"] is not None]
         template = None
@@ -895,8 +913,46 @@ class _Planner:
         if item.id in self.mapper.classes:
             wrapped = self.mapper.instance(item.id).apply("r2p_e")
             made = f"r2p_object(r2p_py, {wrapped})"
-        cause = _CAUSE if self._is_error(item) else "None"
-        return _map_error(template, self._variant_name(item), cause, made)
+        # Naming the type tells the stub which kinds a kept function can have.
+        kind = f"R2pSeen::<{item.path}>(&r2p_e).kind()"
+        if item.data["generics"]["params"]:
+            # What a line of its own would need to say of the parameters is too
+            # much to copy, so each function names the variants for itself.
+            arms = "".join(self._kinds(item, item.path))
+            kind = f"match &r2p_e {{ {arms}_ => None }}"
+        return _map_error(template, behind, made, kind)
+
+    def _kinds(self, item: Item, enum: str) -> Iterator[str]:
+        """Yield the code that names each variant of an enum."""
+        ids = item.data.get("variants", [])
+        for variant in filter(None, map(self.crate.item, ids)):
+            # Hidden variants have no name to give.
+            if is_identifier(variant["name"]):
+                name = rust_name(variant["name"])
+                yield f'{enum}::{name} {{ .. }} => Some("{variant["name"]}"), '
+
+    def _boxed(self, args: list[Json], scope: Scope) -> str:
+        """Return code for a box that holds any error, or one of the crate's.
+
+        Returns an empty string for other boxes. Their own type says enough.
+        """
+        if not args:
+            return ""
+        path = self.mapper.resolve(args[0], scope).get("resolved_path")
+        # shortcut: a class has a size, except in crates that make their own
+        # unsized types. Their functions are left out; ask the mapper if it matters.
+        if path is not None and path["id"] in self.mapper.classes:
+            return ".map_err(|r2p_e| *r2p_e)" + self._failure(args[0], scope)
+        inner = args[0].get("dyn_trait")
+        if inner is None or not inner["traits"]:
+            return ""
+        trait = inner["traits"][0]["trait"]
+        is_error = trait["path"].split("::")[-1] == "Error" and self.crate.origin(
+            trait["id"]
+        ) in ("core", "std")
+        if is_error and inner["lifetime"] in (None, "'static"):
+            return _map_error("{}", "r2p_behind(r2p_py, &*r2p_e)")
+        return ""
 
     def _is_error(self, item: Item) -> bool:
         """Return whether a type is an error that Rust can pass on as a cause."""
@@ -906,28 +962,42 @@ class _Planner:
         )
 
     def _look(self, item: Item) -> None:
-        """Let a chain of errors name the variant of this one and look inside it."""
-        if "variants" not in item.data or not self._is_error(item):
+        """Say which variant an error is, and which error it holds.
+
+        It's a line of its own, so a variant that the documentation has and the
+        build hasn't costs the names and not the functions that return the error.
+        """
+        is_error = self._is_error(item) or item.id in self.plan.errors
+        if "variants" not in item.data or not is_error:
             return
-        arms = []
+        rust = self._known(item)
+        if self._is_error(item):
+            # Only an error can be found behind another one.
+            rust += (
+                f" fn look_{item.id}(error: &R2pError) -> Option<R2pLook<'_>> "
+                f"{{ r2p_look_as::<{item.path}>(error) }}"
+            )
+        if rust:
+            # No owner: it's needed even if Python never gets the class.
+            key = f"{_label(item)} (kind)"
+            self._add(Binding(key=key, kind="look", rust=rust.strip(), stub=()))
+
+    def _known(self, item: Item) -> str:
+        """Return the code that names the variants of an enum, if it can be written."""
+        if item.data["generics"]["params"]:
+            return ""  # See `_failure`.
+        holds = []
         for variant in filter(None, map(self.crate.item, item.data["variants"])):
             held = self._held_error(variant, _own_scope(item))
             if held and is_identifier(variant["name"]):
-                path = f"{item.path}::{rust_name(variant['name'])}"
-                arms.append(f"{path} {{ {held}: inner, .. }} => Some(inner), ")
-        kind = self._variant_name(item).replace("r2p_e", "error")
-        self._add(
-            Binding(
-                key=f"{_label(item)} (cause)",
-                kind="look",
-                rust=f"fn look_{item.id}(error: &R2pError) "
-                "-> Option<(Option<&'static str>, Option<&R2pError>)> "
-                f"{{ let error = error.downcast_ref::<{item.path}>()?; "
-                f"let inner: Option<&R2pError> = match error {{ {''.join(arms)}"
-                f"_ => None }}; Some(({kind}, inner)) }}",
-                stub=(),
-                # No owner: it's needed even if Python never gets the class.
-            )
+                name = rust_name(variant["name"])
+                holds.append(f"Self::{name} {{ {held}: inner, .. }} => Some(inner), ")
+        return (
+            f"impl R2pKnown for {item.path} {{ "
+            "fn r2p_kind(&self) -> Option<&'static str> "
+            f"{{ match self {{ {''.join(self._kinds(item, 'Self'))}_ => None }} }} "
+            "fn r2p_held(&self) -> Option<&R2pError> "
+            f"{{ match self {{ {''.join(holds)}_ => None }} }} }}"
         )
 
     def _held_error(self, variant: Json, scope: Scope) -> str:
@@ -953,50 +1023,39 @@ class _Planner:
                 return str(position) if shape == "tuple" else rust_name(entry["name"])
         return ""
 
-    def _variant_name(self, item: Item) -> str:
-        """Return code that names the variant of an error, if it is an enum."""
-        variants = filter(None, map(self.crate.item, item.data.get("variants", [])))
-        arms = [
-            f"{item.path}::{rust_name(variant['name'])} {{ .. }} => "
-            f'Some("{variant["name"]}"), '
-            for variant in variants
-            if is_identifier(variant["name"])
-        ]
-        # Hidden variants have no name to give.
-        return f"match &r2p_e {{ {''.join(arms)}_ => None }}" if arms else "None"
-
-    def _is_io(self, path: Json) -> bool:
-        """Return whether this is ``io::Error``, or the ``io::Result`` with it."""
+    def _is_io(self, path: Json, name: str = "Error") -> bool:
+        """Return whether this is ``io::Error``, or another name ``io`` has."""
         entry = self.crate.paths.get(str(path["id"]))
-        return (
-            entry is not None
-            and entry["path"][1:3] == ["io", "error"]
-            and entry["path"][-1] in ("Error", "Result")
+        return entry is not None and entry["path"] in (
+            ["std", "io", "error", name],
+            ["core", "io", "error", name],
         )
 
-    def _io_error(self, path: Json | None) -> str:
-        """Return code for an error from elsewhere, which may be an I/O error."""
-        if path is None or not self._is_io(path):
-            return _map_error("{}")
-        kind = 'Some(&format!("{:?}", r2p_e.kind()))'
-        return _map_error("{}", kind, _CAUSE)
+
+# These ask an error what it is and what is behind it, if it can be asked.
+_KIND = "R2pSeen(&r2p_e).kind()"
+_BEHIND = "R2pSeen(&r2p_e).behind(r2p_py)"
 
 
 def _map_error(
-    template: str | None, kind: str = "None", cause: str = "None", made: str = "None"
+    template: str | None, behind: str = _BEHIND, made: str = "None", kind: str = _KIND
 ) -> str:
     """Return code that turns the error of a result into an exception.
 
     Args:
         template: How to print it, or None if it can't be printed.
-        kind: Code for its kind.
-        cause: Code for the exception that caused it.
+        behind: Code for its kind and its cause, as Rust's own errors give them.
         made: Code for the object that goes with it. Uses the error up.
+        kind: Code for the name of its variant.
     """
     text = '"The Rust code reported an error"'
     if template is not None:
         text = f'&format!("{template}", r2p_e)'
-    return f".map_err(|r2p_e| r2p_failure(r2p_py, {text}, {kind}, {cause}, {made}))"
+    # An error that may borrow can't be asked what it holds either.
+    held = "None" if behind == "(None, None)" else "R2pSeen(&r2p_e).held(r2p_py)"
+    return (
+        f".map_err(|r2p_e| r2p_raise(r2p_py, {text}, {kind}, {held}, {behind}, {made}))"
+    )
 
 
 def _receiver(rust_type: Json) -> tuple[Literal["&self", "&mut self"], str]:

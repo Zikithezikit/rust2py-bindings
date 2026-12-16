@@ -52,7 +52,10 @@ fn r2p_failure(
     object: Option<Py<PyAny>>,
 ) -> PyErr {
     let error = r2p_error(text);
-    error.set_cause(py, cause);
+    // Only if there is one: setting it hides what Python was handling at the time.
+    if cause.is_some() {
+        error.set_cause(py, cause);
+    }
     // If these fail, the message still gets through.
     let _ = error.value(py).setattr("kind", kind);
     let _ = error.value(py).setattr("error", object);
@@ -60,22 +63,37 @@ fn r2p_failure(
 }
 
 type R2pError = dyn std::error::Error + 'static;
+type R2pLook<'a> = (Option<&'static str>, Option<&'a R2pError>);
+
+/// What is known about one of the crate's error types.
+trait R2pKnown {
+    fn r2p_kind(&self) -> Option<&'static str>;
+    fn r2p_held(&self) -> Option<&R2pError>;
+}
+
+fn r2p_look_as<T>(error: &R2pError) -> Option<R2pLook<'_>>
+where
+    T: R2pKnown + std::error::Error + 'static,
+{
+    let error = error.downcast_ref::<T>()?;
+    Some((error.r2p_kind(), error.r2p_held()))
+}
 
 /// Finds the kind of an error, and the error that caused it.
 fn r2p_look(error: &R2pError) -> (Option<String>, Option<&R2pError>) {
     for look in R2P_LOOKS {
-        if let Some((kind, inner)) = look(error) {
-            return (kind.map(str::to_string), inner.or_else(|| error.source()));
+        if let Some((kind, held)) = look(error) {
+            return (kind.map(str::to_string), held.or_else(|| error.source()));
         }
     }
     let io = error.downcast_ref::<std::io::Error>();
     (io.map(|io| format!("{:?}", io.kind())), error.source())
 }
 
-/// Makes a chain of exceptions out of the errors behind an error.
-fn r2p_cause(py: Python<'_>, error: &R2pError) -> Option<PyErr> {
+/// Makes a chain of exceptions out of an error and the errors behind it.
+fn r2p_chain(py: Python<'_>, first: Option<&R2pError>) -> Option<PyErr> {
     let mut chain = Vec::new();
-    let mut next = r2p_look(error).1;
+    let mut next = first;
     while let Some(error) = next {
         // An error that causes itself would never end.
         if chain.len() == 16 {
@@ -88,6 +106,63 @@ fn r2p_cause(py: Python<'_>, error: &R2pError) -> Option<PyErr> {
     chain.into_iter().rev().fold(None, |cause, (text, kind)| {
         Some(r2p_failure(py, &text, kind.as_deref(), cause, None))
     })
+}
+
+/// The kind of an error that Rust can pass on, and what caused it.
+fn r2p_behind(py: Python<'_>, error: &R2pError) -> (Option<String>, Option<PyErr>) {
+    let (kind, inner) = r2p_look(error);
+    (kind, r2p_chain(py, inner))
+}
+
+/// Asks what is known about an error of any type. The methods of the traits answer
+/// "nothing". The compiler only falls back on them if the type doesn't qualify for
+/// the methods of the same name further down.
+struct R2pSeen<'a, T>(&'a T);
+
+trait R2pUnknown {
+    fn kind(&self) -> Option<&'static str> {
+        None
+    }
+    fn held(&self, _: Python<'_>) -> Option<PyErr> {
+        None
+    }
+}
+
+trait R2pNothingBehind {
+    fn behind(&self, _: Python<'_>) -> (Option<String>, Option<PyErr>) {
+        (None, None)
+    }
+}
+
+impl<T> R2pUnknown for R2pSeen<'_, T> {}
+impl<T> R2pNothingBehind for R2pSeen<'_, T> {}
+
+impl<T: R2pKnown> R2pSeen<'_, T> {
+    fn kind(&self) -> Option<&'static str> {
+        self.0.r2p_kind()
+    }
+    fn held(&self, py: Python<'_>) -> Option<PyErr> {
+        r2p_chain(py, self.0.r2p_held())
+    }
+}
+
+impl<T: std::error::Error + 'static> R2pSeen<'_, T> {
+    fn behind(&self, py: Python<'_>) -> (Option<String>, Option<PyErr>) {
+        r2p_behind(py, self.0)
+    }
+}
+
+/// Reports an error of the crate with everything that was found out about it.
+fn r2p_raise(
+    py: Python<'_>,
+    text: &str,
+    kind: Option<&str>,
+    held: Option<PyErr>,
+    behind: (Option<String>, Option<PyErr>),
+    object: Option<Py<PyAny>>,
+) -> PyErr {
+    let kind = kind.or(behind.0.as_deref());
+    r2p_failure(py, text, kind, held.or(behind.1), object)
 }
 
 fn r2p_object<T>(py: Python<'_>, value: T) -> Option<Py<PyAny>>
@@ -238,8 +313,7 @@ fn r2p_order<T: PartialOrd>(a: &T, b: &T, op: CompareOp) -> Option<bool> {
 
 _MODULE = """\
 /// The error types of the crate that `r2p_look` knows.
-const R2P_LOOKS: &[fn(&R2pError) -> Option<(Option<&'static str>, Option<&R2pError>)>] =
-    &[NAMES];
+const R2P_LOOKS: &[fn(&R2pError) -> Option<R2pLook<'_>>] = &[NAMES];
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -248,6 +322,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let error = m.py().get_type::<RustError>();
     error.setattr("kind", m.py().None())?;
     error.setattr("error", m.py().None())?;
+    // The object can't be pickled, and the exception has to get out of a worker.
+    // These use no names but their own: the caller's module may redefine any other.
+    let reduce = c"lambda e: (e.__class__, e.args, \
+        {name: value for name, value in e.__dict__.items() if name != 'error'})";
+    let copy = c"lambda e: \
+        (lambda new: new.__dict__.update(e.__dict__) or new)(e.__class__(*e.args))";
+    error.setattr("__reduce__", m.py().eval(reduce, None, None)?)?;
+    error.setattr("__copy__", m.py().eval(copy, None, None)?)?;
     m.add("RustError", error)?;
     m.add("RustPanic", m.py().get_type::<RustPanic>())?;
 """
@@ -261,10 +343,6 @@ import os as _os
 import pathlib as _pathlib
 import typing as _typing
 
-_Kind = _typing.Literal[
-KINDS
-]
-
 class RustError(Exception):
     \"\"\"The Rust code reported an error, or returned what Python can't hold.
 
@@ -273,7 +351,12 @@ class RustError(Exception):
         error: The crate's own error object, if Python can hold it.
     \"\"\"
 
-    kind: _Kind | None
+    kind: (
+        _typing.Literal[
+KINDS
+        ]
+        | None
+    )
     error: _builtins.object
 
 class RustPanic(RustError):
@@ -347,7 +430,8 @@ def rust_source(
         emit("}", item.key)
     for item in [*looks, *rest]:
         emit(item.rust, item.key)
-    names = ", ".join(item.rust[3 : item.rust.index("(")] for item in looks)
+    found = (re.findall(r"\bfn (look_\d+)\(", item.rust) for item in looks)
+    names = ", ".join(itertools.chain(*found))
     lines += _MODULE.replace("NAMES", names).splitlines()
     for item in classes:
         assert item.owner is not None
@@ -386,9 +470,7 @@ def stub_source(bindings: Iterable[Binding]) -> str:
     classes, members, rest = _grouped(bindings)
     module_names = {item.name for item in [*classes, *rest]}
     # Type checkers then notice when a new version of the crate renames one.
-    found = (re.findall(r'=> Some\("(\w+)"\)', item.rust) for item in bindings)
-    kinds = sorted({*_IO_KINDS, *itertools.chain(*found)})
-    listed = "\n".join(f'    "{kind}",' for kind in kinds)
+    listed = "\n".join(f'            "{kind}",' for kind in _kinds(bindings))
     lines = _STUB_HEADER.replace("KINDS", listed).splitlines()
     for item in classes:
         assert item.owner is not None
@@ -402,6 +484,24 @@ def stub_source(bindings: Iterable[Binding]) -> str:
     for item in rest:
         lines += ["", *_unshadowed(item.stub, module_names)]
     return "\n".join(lines) + "\n"
+
+
+def _kinds(bindings: list[Binding]) -> list[str]:
+    """Return every name that the ``kind`` of an error can be."""
+    rest = " ".join(item.rust for item in bindings if item.kind != "look")
+    kinds = set(_IO_KINDS)
+    for item in bindings:
+        named = None
+        if item.kind == "look":
+            named = re.match(r"impl R2pKnown for (\S+) ", item.rust)
+        # Rust finds one of its own errors behind any other. The kinds of the
+        # rest only occur if a function that was kept names their type.
+        occurs = "fn look_" in item.rust or (
+            named is not None and f"R2pSeen::<{named[1]}>" in rest
+        )
+        if item.kind != "look" or occurs:
+            kinds.update(re.findall(r'=> Some\("(\w+)"\)', item.rust))
+    return sorted(kinds)
 
 
 def _defined(stub: tuple[str, ...]) -> list[str]:

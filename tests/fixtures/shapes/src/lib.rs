@@ -256,6 +256,100 @@ pub fn load(path: &Path, nested: u8) -> Result<Shape, LoadError> {
     circle(radius).map_err(|why| LoadError::Shape { place: 1, why })
 }
 
+/// Not an error as Rust sees it, and still it holds one.
+#[derive(Debug)]
+pub enum Trouble {
+    Disk(std::io::Error),
+}
+
+pub fn open(path: &Path) -> Result<String, Trouble> {
+    std::fs::read_to_string(path).map_err(Trouble::Disk)
+}
+
+/// Any error at all, the way many crates pass them on.
+pub fn open_boxed(path: &Path) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(std::fs::read_to_string(path)?)
+}
+
+pub fn load_boxed(path: &Path) -> Result<Shape, Box<LoadError>> {
+    load(path, 0).map_err(Box::new)
+}
+
+/// Errors that Python can't hold. They still have a kind.
+#[derive(Debug)]
+pub enum Refused<'a> {
+    Word(&'a str),
+}
+
+pub fn refuse(word: &str) -> Result<u8, Refused<'_>> {
+    Err(Refused::Word(word))
+}
+
+#[derive(Debug)]
+pub enum Failure<T> {
+    Odd(T),
+}
+
+pub fn fail(code: u8) -> Result<u8, Failure<u8>> {
+    Err(Failure::Odd(code))
+}
+
+/// Has a name for one of its forms, which is then a class.
+pub type CodeFailure = Failure<u8>;
+
+/// The documentation has a variant that the build hasn't.
+#[derive(Debug)]
+pub enum Patchy {
+    Always,
+    #[cfg(doc)]
+    Documented,
+}
+
+pub fn patch() -> Result<u8, Patchy> {
+    Err(Patchy::Always)
+}
+
+/// Only a function that the build hasn't got reports this one.
+#[derive(Debug)]
+pub enum Unheard {
+    Silent,
+}
+
+#[cfg(doc)]
+pub fn whisper() -> Result<u8, Unheard> {
+    Err(Unheard::Silent)
+}
+
+/// Borrows, and one of its forms has a name.
+#[derive(Debug)]
+pub enum Quoted<T> {
+    Word(T),
+}
+
+pub type Motto = Quoted<&'static str>;
+
+pub fn quote(word: &str) -> Result<u8, Quoted<&str>> {
+    Err(Quoted::Word(word))
+}
+
+/// Asks more of its parameter than a line of its own could say.
+#[derive(Debug)]
+pub enum Picky<T: Copy> {
+    Fussy(T),
+}
+
+pub fn fuss(code: u8) -> Result<u8, Picky<u8>> {
+    Err(Picky::Fussy(code))
+}
+
+pub fn fuss_twice(code: u8) -> Result<u8, Failure<Picky<u8>>> {
+    Err(Failure::Odd(Picky::Fussy(code)))
+}
+
+pub fn complain(text: &str) -> Result<u8, Box<str>> {
+    Err(text.into())
+}
+
 pub fn total_area(shapes: &[Shape]) -> f64 {
     shapes.iter().map(Shape::area).sum()
 }

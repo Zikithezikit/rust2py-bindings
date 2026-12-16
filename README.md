@@ -99,7 +99,7 @@ Everything is an ordinary exception, and `except Exception` catches all of it. P
 
 | What happened | Exception |
 |---|---|
-| an argument has the wrong type | `TypeError` |
+| an argument has the wrong type, or a date has no timezone | `TypeError` |
 | a number is too large or too small | `OverflowError` |
 | the type is right but the value isn't, such as 3 bytes for a key of 4 | `ValueError` |
 | the same object is used twice in one call, or by two threads at once | `RuntimeError` |
@@ -129,6 +129,8 @@ A `RustError` also says which error it is, so you don't have to search its text:
 - `error.error` is the crate's own error object, with its fields and methods. It's `None` if Python can't hold it.
 - `error.__cause__` is the error behind this one, if there is one. It's a `RustError` too, with its own `kind` and its own cause, but without an object.
 
+An error that the crate passes on from another crate has no kind, unless it's an I/O error. One inside a catch-all type such as `anyhow::Error` has no cause either. Its message is all there is.
+
 ```python
 except mycrate.RustError as error:
     if error.kind == "NotFound":
@@ -138,6 +140,8 @@ except mycrate.RustError as error:
     elif error.kind == "Io":
         print("Can't read it:", error.__cause__)
 ```
+
+A `RustError` can be pickled, so it gets back from a worker process. Its `error` object stays behind.
 
 The names come from the crate, and a new major version may rename them. The stubs list all of them, so a type checker such as mypy in strict mode points out a name that doesn't exist.
 

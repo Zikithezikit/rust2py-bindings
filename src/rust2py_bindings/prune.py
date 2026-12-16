@@ -77,7 +77,13 @@ def _without_members(
         for item in plan.bindings
         if item.kind == "class" and item.key not in present
     )
-    return {key: why for key, why in skipped.items() if not key.startswith(gone)}
+    # Nobody asked for the lines that only name the kinds of an error.
+    plumbing = {item.key for item in plan.bindings if item.kind == "look"}
+    return {
+        key: why
+        for key, why in skipped.items()
+        if not key.startswith(gone) and key not in plumbing
+    }
 
 
 def _blame(errors: list[CompileError], owners: dict[int, str]) -> dict[str, Reason]:

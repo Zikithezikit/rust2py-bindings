@@ -142,9 +142,10 @@ class Value:
         """What an argument should be, for the message when it's something else."""
         text = re.sub(r"\b_\w+\.", "", self.python)
         limits = [limit for name, limit in _LIMITS.items() if name in self.rust]
-        sizes = set(re.findall(r"\b([iu])(8|16|32|64)\b", self.rust))
-        if len(sizes) == 1 and re.search(r"\bint\b", text):
-            ((sign, bits),) = sizes
+        # Only if all its numbers are of one type. Sizes depend on the computer.
+        sizes = set(re.findall(r"\b([iu])(8|16|32|64|128|size)\b", self.rust))
+        ((sign, bits),) = sizes if len(sizes) == 1 else [("", "")]
+        if bits in ("8", "16", "32", "64") and re.search(r"\bint\b", text):
             count = 1 << int(bits)
             low = -count // 2 if sign == "i" else 0
             limits.append(f"{low} to {low + count - 1}")

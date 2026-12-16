@@ -4,11 +4,14 @@ import datetime
 import functools
 import importlib
 import os
+import pickle
 import subprocess
 import sys
 import threading
 import zipfile
 from collections.abc import Callable, Iterator
+from copy import copy as shallow
+from copy import deepcopy
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -133,6 +136,51 @@ def test_telling_errors_apart(m: ModuleType, tmp_path: Path) -> None:
     assert (error.kind, error.error) == (None, None)
     error = caught(m.divide, 1, 0)
     assert (error.kind, error.error) == (None, None)
+    # An error without a cause must not claim to hide what was being handled.
+    error = caught(m.limited, 10)
+    assert (error.__cause__, error.__suppress_context__) == (None, False)
+
+    # Rust doesn't know that this one is an error, and it still says what it holds.
+    error = caught(m.open, tmp_path / "missing")
+    assert (error.kind, error.__cause__.kind) == ("Disk", "NotFound")
+    assert isinstance(error.error, m.Trouble)
+    error = caught(m.open_boxed, tmp_path / "missing")
+    assert (error.kind, error.error) == ("NotFound", None)
+    (tmp_path / "shape").write_text("-1")
+    error = caught(m.load_boxed, tmp_path / "shape")
+    assert (error.kind, error.__cause__.kind) == ("Shape", "Negative")
+    assert isinstance(error.error, m.LoadError)
+    # These types never get to Python, and their errors still say which one it is.
+    assert (caught(m.refuse, "no").kind, caught(m.fail, 1).kind) == ("Word", "Odd")
+    assert (caught(m.fuss, 1).kind, caught(m.fuss_twice, 1).kind) == ("Fussy", "Odd")
+    assert isinstance(caught(m.fail, 1).error, m.CodeFailure)
+    assert (caught(m.quote, "no").kind, str(caught(m.quote, "no"))) == (
+        *("Word", 'Word("no")'),
+    )
+    # The names of this one don't compile, which must not cost the function.
+    assert (caught(m.patch).kind, str(caught(m.patch))) == (None, "Always")
+    error = caught(m.complain, "no")
+    assert (error.kind, str(error)) == (None, "no")
+
+
+def test_errors_can_leave_the_process(m: ModuleType) -> None:
+    with pytest.raises(m.RustError) as caught:
+        m.circle(-1.0)
+    error = caught.value
+    error.__notes__ = ["while drawing"]
+    globals()["type"] = "shadowed"  # Scripts do this, and it must not matter.
+    try:
+        copies = (pickle.loads(pickle.dumps(error)), deepcopy(error), shallow(error))
+    finally:
+        del globals()["type"]
+    for copy in copies:
+        assert copy.__class__ is m.RustError and copy.__notes__ == error.__notes__
+        assert (str(copy), copy.kind) == ("size -1 is negative", "Negative")
+    # The object can't be sent. Only a plain copy still has it.
+    assert [copy.error for copy in copies] == [None, None, error.error]
+    with pytest.raises(m.RustPanic) as panic:
+        m.divide(1, 0)
+    assert type(pickle.loads(pickle.dumps(panic.value))) is m.RustPanic
 
 
 def test_errors_behind_an_error(m: ModuleType, tmp_path: Path) -> None:
@@ -351,14 +399,18 @@ def test_type_checkers_know_every_kind(built: Path, tmp_path: Path) -> None:
         "    assert error.kind != 'Negative' and error.kind != 'Empty'\n"
         "    assert error.kind != 'NotFound' and error.kind is not None\n"
         "    assert error.kind != 'Negativ'\n"
+        # A variant of something that is never an error isn't a kind.
+        "    assert error.kind != 'Circle'\n"
+        # Nor one of an error that no function in the package can report.
+        "    assert error.kind != 'Silent'\n"
     )
     command = [sys.executable, "-m", "mypy", "--strict", str(script)]
     path = {**os.environ, "MYPYPATH": str(built / "site")}
     result = subprocess.run(
         command, capture_output=True, text=True, cwd=tmp_path, env=path
     )
-    assert "Found 1 error" in result.stdout, result.stdout
-    assert "script.py:5" in result.stdout
+    assert "Found 3 errors" in result.stdout, result.stdout
+    assert all(f"script.py:{line}" in result.stdout for line in (5, 6, 7))
 
 
 def test_everything_left_out_is_explained(built: Path) -> None:
@@ -371,18 +423,21 @@ def test_everything_left_out_is_explained(built: Path) -> None:
             reason = line.strip()
     assert reasons == {
         "Holds or returns a view into other data, which Python can't keep safely:": {
-            "View",
-            "view",
+            *("View", "view", "Refused"),
         },
         "Uses a type that has no Python counterpart yet:": {
-            *("groups", "pairs", "LoadError.Io", "LoadError.Number")
+            *("groups", "pairs", "LoadError.Io", "LoadError.Number", "Trouble.Disk")
         },
         "Can't be moved between threads, which Python needs:": {"Shared", "Tangled"},
         "Needs a type that was left out:": {"unwrap_shared"},
         "Can crash Python if used wrongly:": {"peek"},
+        "Could not be translated safely:": {"Patchy.Documented", "whisper"},
+        "Nothing available from Python creates or returns one:": {"Motto"},
         "Runs asynchronously, which isn't supported yet:": {"later"},
         "Needs a function to call back, which isn't supported yet:": {"apply"},
-        "Accepts many possible types, and none could be chosen safely:": {"largest"},
+        "Accepts many possible types, and none could be chosen safely:": {
+            *("largest", "Picky")
+        },
         "Changes a value you pass in, and Python wouldn't see the change:": {"fill"},
         "Gives direct access to the inside of another object:": {
             "Point.x_mut",
